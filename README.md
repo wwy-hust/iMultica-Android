@@ -1,6 +1,6 @@
 # iMultica 安卓客户端
 
-个人侧载版，支持 Android 8.0 及以上。使用原签名构建时，可覆盖安装旧版。构建生成的 APK 位于 `dist/iMultica-Android-v2.7.0.apk`。
+个人侧载版，支持 Android 8.0 及以上。使用原签名构建时，可覆盖安装旧版。构建生成的 APK 位于 `dist/iMultica-Android-v2.7.1.apk`。
 
 应用直接连接 `https://api.multica.woa.com`，业务页面用 Android Activity 和原生控件实现。手机接入内网后，在应用里用 iOA 登录。系统浏览器仅负责组织授权，完成后返回应用。也可使用在 iMultica 设置中创建的个人访问令牌。令牌在手机上由 Android Keystore 加密保护。
 

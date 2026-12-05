@@ -93,7 +93,12 @@ public final class IssueDetailActivity extends BaseActivity {
     private EditText composing;
     private EditText taskInput;
     private Button recipientButton;
+    private Button latestButton;
     private Button sendButton;
+    private View composerHost;
+    private boolean compactComposer;
+    private final View.OnLayoutChangeListener composerExtent = (view, left, top, right, bottom,
+            oldLeft, oldTop, oldRight, oldBottom) -> updateComposerExtent(bottom - top);
     private TextView sendReceipt;
     private LinearLayout executionSummary;
     private TextView executionState;
@@ -328,7 +333,8 @@ public final class IssueDetailActivity extends BaseActivity {
         recipientButton.setMaxLines(2);
         recipientButton.setEllipsize(TextUtils.TruncateAt.END);
         controls.addView(recipientButton, new LinearLayout.LayoutParams(0, -2, 1));
-        controls.addView(quietButton("最新消息", this::jumpLatest));
+        latestButton = quietButton("最新消息", this::jumpLatest);
+        controls.addView(latestButton);
         footer.addView(controls, new LinearLayout.LayoutParams(-1, -2));
 
         sendReceipt = label("", 13, R.color.muted);
@@ -359,8 +365,23 @@ public final class IssueDetailActivity extends BaseActivity {
         entry.addView(sendButton, sendParams);
         footer.addView(entry, new LinearLayout.LayoutParams(-1, -2));
         dock(footer);
+        composerHost = findViewById(android.R.id.content);
+        composerHost.addOnLayoutChangeListener(composerExtent);
+        updateComposerExtent(composerHost.getHeight());
         focusPage();
         updateTaskComposer();
+    }
+
+    private void updateComposerExtent(int height) {
+        if (taskInput == null || height <= 0) return;
+        boolean largeText = getResources().getConfiguration().fontScale >= 1.3f;
+        boolean compact = height < dp(largeText ? 460 : 330);
+        if (compact == compactComposer) return;
+        compactComposer = compact;
+        recipientButton.setMaxLines(compact ? 1 : 2);
+        taskInput.setMaxLines(compact ? 2 : 4);
+        latestButton.setVisibility(compact ? View.GONE : View.VISIBLE);
+        updateExecutionSummary();
     }
 
     private void buildExecutionSummary(LinearLayout footer) {
@@ -380,11 +401,7 @@ public final class IssueDetailActivity extends BaseActivity {
         executionProgress.setEllipsize(TextUtils.TruncateAt.END);
         copy.addView(executionProgress);
         executionSummary.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
-        executionDetails = quietButton("执行详情", () -> {
-            cancelPendingJump();
-            if (execution == null) refreshContext();
-            else openRun(IssueContext.runId(execution));
-        });
+        executionDetails = quietButton("执行详情", this::showCurrentExecution);
         executionSummary.addView(executionDetails);
         LinearLayout.LayoutParams margin = new LinearLayout.LayoutParams(-1, -2);
         margin.topMargin = dp(6);
@@ -394,7 +411,7 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void updateExecutionSummary() {
         if (executionSummary == null) return;
-        executionSummary.setVisibility(execution != null || runsUnavailable ? View.VISIBLE : View.GONE);
+        executionSummary.setVisibility(!compactComposer && (execution != null || runsUnavailable) ? View.VISIBLE : View.GONE);
         String action = execution == null ? "重试" : "执行详情";
         if (!TextUtils.equals(executionDetails.getText(), action)) executionDetails.setText(action);
         if (execution == null) {
@@ -421,10 +438,20 @@ public final class IssueDetailActivity extends BaseActivity {
         return agentNames.getOrDefault(Api.first(run, "agent_id"), "");
     }
 
+    private void showCurrentExecution() {
+        cancelPendingJump();
+        if (execution == null) refreshContext();
+        else openRun(IssueContext.runId(execution));
+    }
+
     private void saveTaskInput() {
         if (taskInput != null) taskDraft = taskInput.getText().toString();
+        if (composerHost != null) composerHost.removeOnLayoutChangeListener(composerExtent);
+        composerHost = null;
+        compactComposer = false;
         taskInput = null;
         recipientButton = null;
+        latestButton = null;
         sendButton = null;
         sendReceipt = null;
         executionSummary = null;
@@ -523,14 +550,23 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void actions() {
         cancelPendingJump();
-        String[] labels = {"按任务规则发表评论", "刷新任务和上下文", "编辑标题和描述", "修改状态", "修改优先级",
-                "指派负责人", "设置任务日期", "管理任务标签", "附件", "子任务和关联 PR", "执行记录"};
-        Runnable[] controls = {() -> commentDialog(null), this::show,
+        List<String> labels = new ArrayList<>(java.util.Arrays.asList("按任务规则发表评论", "刷新任务和上下文",
+                "编辑标题和描述", "修改状态", "修改优先级", "指派负责人", "设置任务日期", "管理任务标签", "附件",
+                "子任务和关联 PR", "执行记录"));
+        List<Runnable> controls = new ArrayList<>(java.util.Arrays.asList(() -> commentDialog(null), this::show,
                 () -> startActivityForResult(workspaceScreen(IssueEditorActivity.class).putExtra("issue_id", id), EDIT),
                 this::statusPicker, this::priorityPicker, this::assignmentMenu, this::dateMenu,
-                this::labels, this::attachments, this::relations, this::runs};
-        new AlertDialog.Builder(this).setTitle("任务操作").setItems(labels, (dialog, which) -> {
-            if (!mutating) controls[which].run();
+                this::labels, this::attachments, this::relations, this::runs));
+        if (compactComposer) {
+            labels.add(0, "最新消息");
+            controls.add(0, this::jumpLatest);
+            if (execution != null || runsUnavailable) {
+                labels.add(1, execution == null ? "重试运行状态" : "当前执行详情");
+                controls.add(1, this::showCurrentExecution);
+            }
+        }
+        new AlertDialog.Builder(this).setTitle("任务操作").setItems(labels.toArray(new String[0]), (dialog, which) -> {
+            if (!mutating) controls.get(which).run();
         }).show();
     }
 
