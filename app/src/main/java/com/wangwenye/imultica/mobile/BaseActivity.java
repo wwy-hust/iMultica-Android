@@ -39,6 +39,8 @@ abstract class BaseActivity extends Activity {
     protected Api api;
     private LinearLayout root;
     private LinearLayout toolbar;
+    private LinearLayout toolbarTitles;
+    private TextView toolbarTitle;
     private String currentTab;
     private Button inboxTab;
     private boolean resumed;
@@ -108,6 +110,7 @@ abstract class BaseActivity extends Activity {
             top.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
         LinearLayout titleGroup = new LinearLayout(this);
+        toolbarTitles = titleGroup;
         titleGroup.setOrientation(LinearLayout.VERTICAL);
         if (isWorkspaceRoot() && !backVisible && !workspaceName().isEmpty()) {
             TextView workspace = label(workspaceName(), 12, R.color.muted);
@@ -116,6 +119,7 @@ abstract class BaseActivity extends Activity {
             titleGroup.addView(workspace);
         }
         TextView name = label(title, isWorkspaceRoot() && !backVisible ? 25 : 21, R.color.ink);
+        toolbarTitle = name;
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         if (Build.VERSION.SDK_INT >= 28) name.setAccessibilityHeading(true);
         titleGroup.addView(name);
@@ -143,6 +147,32 @@ abstract class BaseActivity extends Activity {
 
     protected void toolbarAction(String title, Runnable action) {
         toolbar.addView(quietButton(title, action));
+    }
+
+    protected void toolbarIdentity(String identifier, String title) {
+        if (identifier.isEmpty() && title.isEmpty()) return;
+        if (!identifier.isEmpty()) {
+            TextView code = label(identifier, 12, R.color.accent);
+            code.setMaxLines(1);
+            code.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            code.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            toolbarTitles.addView(code, 0);
+        }
+        if (!title.isEmpty()) toolbarTitle.setText(title);
+        toolbarTitle.setTextSize(18);
+        toolbarTitle.setMaxLines(1);
+        toolbarTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        toolbarTitle.setContentDescription(getTitle()
+                + (identifier.isEmpty() ? "" : "，" + identifier)
+                + (title.isEmpty() ? "" : "，" + title));
+    }
+
+    protected void toolbarOverflow(String description, Runnable action) {
+        Button button = quietButton("⋯", action);
+        button.setTextSize(22);
+        button.setPadding(0, 0, 0, 0);
+        button.setContentDescription(description);
+        toolbar.addView(button, new LinearLayout.LayoutParams(dp(48), dp(48)));
     }
 
     protected TextView label(String value, int size, int color) {

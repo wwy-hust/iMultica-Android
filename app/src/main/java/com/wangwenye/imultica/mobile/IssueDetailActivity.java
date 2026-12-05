@@ -45,6 +45,7 @@ public final class IssueDetailActivity extends BaseActivity {
     private static final int SAVE_FILE = 63;
     private static final int PICK_FILE = 64;
     private static final int CONTEXT_PAGE = 12;
+    private static final int SAVED_RECEIPTS = 32;
     private String id;
     private String screen = "issue";
     private String downloadId;
@@ -61,6 +62,7 @@ public final class IssueDetailActivity extends BaseActivity {
     private final Runnable refreshTick = this::refreshContext;
     private final Map<String, String> agentNames = new HashMap<>();
     private final Map<String, JSONObject> submittedComments = new LinkedHashMap<>();
+    private final Map<String, String> sentReceipts = new LinkedHashMap<>();
     private final Map<String, View> contextCards = new LinkedHashMap<>();
     private LinearLayout contextRows;
     private View latestRow;
@@ -120,6 +122,14 @@ public final class IssueDetailActivity extends BaseActivity {
             selectedRecipient = state.getString("selected_recipient");
             selectedRecipientName = state.getString("selected_recipient_name", "");
             receipt = state.getString("task_receipt", "");
+            ArrayList<String> receiptIds = state.getStringArrayList("sent_receipt_ids");
+            Bundle receiptLabels = state.getBundle("sent_receipt_labels");
+            if (receiptIds != null && receiptLabels != null) {
+                for (String commentId : receiptIds) {
+                    String label = receiptLabels.getString(commentId);
+                    if (label != null) sentReceipts.put(commentId, label);
+                }
+            }
             descriptionExpanded = state.getBoolean("description_expanded");
             visibleMessages = Math.max(CONTEXT_PAGE, state.getInt("visible_messages", CONTEXT_PAGE));
             openAtLatest = state.getBoolean("open_at_latest", true);
@@ -152,6 +162,14 @@ public final class IssueDetailActivity extends BaseActivity {
         state.putString("selected_recipient", selectedRecipient);
         state.putString("selected_recipient_name", selectedRecipientName);
         state.putString("task_receipt", sendingTaskComment ? "发送结果待确认，可重试" : receipt);
+        if (!sentReceipts.isEmpty()) {
+            Bundle receiptLabels = new Bundle();
+            for (Map.Entry<String, String> sent : sentReceipts.entrySet()) {
+                receiptLabels.putString(sent.getKey(), sent.getValue());
+            }
+            state.putStringArrayList("sent_receipt_ids", new ArrayList<>(sentReceipts.keySet()));
+            state.putBundle("sent_receipt_labels", receiptLabels);
+        }
         state.putBoolean("description_expanded", descriptionExpanded);
         state.putInt("visible_messages", visibleMessages);
         state.putBoolean("open_at_latest", openAtLatest);
@@ -224,21 +242,17 @@ public final class IssueDetailActivity extends BaseActivity {
     }
 
     private void render(JSONObject issue) {
-        toolbarAction("更多操作", this::actions);
+        toolbarIdentity(Api.first(issue, "identifier"), Api.first(issue, "title"));
+        toolbarOverflow("更多操作", this::actions);
         scroll.setOnTouchListener((view, event) -> {
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
                     || action == MotionEvent.ACTION_SCROLL) cancelPendingJump();
             return false;
         });
-        TextView state = label(Api.first(issue, "identifier", "id") + "  ·  " + IssueText.status(issue),
-                13, R.color.accent);
+        TextView state = label("任务状态 · " + IssueText.status(issue), 13, R.color.accent);
         state.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         body.addView(state);
-        TextView title = label(Api.first(issue, "title"), 23, R.color.ink);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        title.setPadding(0, dp(6), 0, dp(6));
-        body.addView(title);
         ownerLine = label("", 14, R.color.muted);
         body.addView(ownerLine);
         showOwner();
@@ -271,6 +285,14 @@ public final class IssueDetailActivity extends BaseActivity {
         }
         if (!names.isEmpty()) summary.addView(label("标签  " + String.join("、", names), 14, R.color.muted));
         if (summary.getChildCount() == 0) summary.addView(label("暂无任务说明", 14, R.color.muted));
+        String title = Api.first(issue, "title");
+        if (!title.isEmpty()) {
+            TextView fullTitle = label(title, 17, R.color.ink);
+            fullTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            fullTitle.setTextIsSelectable(true);
+            fullTitle.setPadding(0, dp(4), 0, dp(3));
+            summary.addView(fullTitle, 0);
+        }
         summary.setVisibility(descriptionExpanded ? View.VISIBLE : View.GONE);
         Button more = quietButton(descriptionExpanded ? "收起任务说明" : "任务说明", null);
         more.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
@@ -512,15 +534,15 @@ public final class IssueDetailActivity extends BaseActivity {
         }).show();
     }
 
-    private void contextAction(LinearLayout holder, String title, Runnable action) {
-        Button button = new Button(this, null, android.R.attr.borderlessButtonStyle);
-        button.setText(title);
-        button.setAllCaps(false);
+    private void contextAction(LinearLayout holder, String title, String description, Runnable action) {
+        Button button = quietButton(title, action);
         button.setTextColor(getColor(R.color.muted));
-        button.setTextSize(14);
-        button.setMinHeight(dp(48));
-        button.setOnClickListener(view -> action.run());
-        holder.addView(button, new LinearLayout.LayoutParams(0, -2, 1));
+        button.setTextSize(13);
+        button.setMinWidth(dp(48));
+        button.setMinimumWidth(dp(48));
+        button.setMaxLines(1);
+        if (!title.equals(description)) button.setContentDescription(description);
+        holder.addView(button, new LinearLayout.LayoutParams(-2, -2));
     }
 
     private boolean contextVisible() {
@@ -732,21 +754,31 @@ public final class IssueDetailActivity extends BaseActivity {
         if (name.isEmpty()) name = "system".equals(actor) ? "系统" : "成员";
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(10), dp(14), dp(8));
+        card.setPadding(dp(14), dp(4), dp(10), dp(8));
         GradientDrawable background = new GradientDrawable();
         background.setColor(getColor(R.color.surface));
         background.setCornerRadius(dp(12));
         background.setStroke(dp(1), getColor(R.color.line));
         boolean highlighted = inboxHighlight != null && inboxHighlight.equals(cardKey(item));
         card.setBackground(highlighted ? shape(R.color.accent_soft, R.color.line, 14) : background);
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout attribution = new LinearLayout(this);
+        attribution.setOrientation(LinearLayout.VERTICAL);
+        attribution.setPadding(0, dp(5), dp(4), dp(5));
         TextView header = label(name, 15, R.color.ink);
         header.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        card.addView(header);
+        attribution.addView(header);
         String when = IssueText.date(item.when);
         String detail = agent ? "智能体回复" : "任务评论";
         if (!item.run && !Api.first(json, "parent_id").isEmpty()) detail += " · 线程回复";
         if (highlighted) detail += " · 关联通知";
-        card.addView(label(detail + (when.isEmpty() ? "" : "  ·  " + when), 13, R.color.muted));
+        attribution.addView(label(detail + (when.isEmpty() ? "" : "  ·  " + when), 13, R.color.muted));
+        headerRow.addView(attribution, new LinearLayout.LayoutParams(0, -2, 1));
+        String commentId = item.run ? "" : Api.first(json, "id");
+        if (!commentId.isEmpty()) contextAction(headerRow, "回复", "回复", () -> commentDialog(commentId));
+        if (item.run) contextAction(headerRow, "记录", "查看执行记录", () -> openRun(item.taskId()));
+        card.addView(headerRow, new LinearLayout.LayoutParams(-1, -2));
         if (!item.content.isEmpty()) addMarkdown(card, item.content);
         JSONArray attachments = json.optJSONArray("attachments");
         for (int i = 0; attachments != null && i < attachments.length(); i++) {
@@ -755,11 +787,12 @@ public final class IssueDetailActivity extends BaseActivity {
             String title = Api.first(attachment, "filename", "name");
             if (!id.isEmpty() && !title.isEmpty()) cardButton(card, title, () -> saveAttachment(id, title));
         }
-        LinearLayout actions = new LinearLayout(this);
-        String commentId = item.run ? "" : Api.first(json, "id");
-        if (!commentId.isEmpty()) contextAction(actions, "回复", () -> commentDialog(commentId));
-        if (item.run) contextAction(actions, "查看执行记录", () -> openRun(item.taskId()));
-        if (actions.getChildCount() > 0) card.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        String sent = sentReceipts.get(commentId);
+        if (sent != null) {
+            TextView confirmed = label(sent, 12, R.color.muted);
+            confirmed.setPadding(0, dp(3), 0, dp(2));
+            card.addView(confirmed, new LinearLayout.LayoutParams(-1, -2));
+        }
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.topMargin = dp(8);
         contextRows.addView(card, params);
@@ -1111,7 +1144,6 @@ public final class IssueDetailActivity extends BaseActivity {
             InputMethodManager keyboard = getSystemService(InputMethodManager.class);
             if (keyboard != null) keyboard.hideSoftInputFromWindow(taskInput.getWindowToken(), 0);
             taskInput.clearFocus();
-            receipt = agent.isEmpty() ? "评论已发布" : followUpReceipt(comment, agent);
             updateTaskComposer();
         }, failure -> {
             sendingTaskComment = false;
@@ -1155,8 +1187,14 @@ public final class IssueDetailActivity extends BaseActivity {
             commentText = null;
             commentAgent = null;
             commentRun = null;
+            String confirmation = agent.isEmpty() ? "已发送" : followUpReceipt(comment, agent);
+            sentReceipts.put(Api.first(comment, "id"), confirmation);
+            if (sentReceipts.size() > SAVED_RECEIPTS) {
+                sentReceipts.remove(sentReceipts.keySet().iterator().next());
+            }
             success.accept(comment);
             showPublishedComment(comment);
+            if (contextVisible()) contextRows.announceForAccessibility(confirmation);
         }, error -> {
             mutating = false;
             failure.accept(error);
