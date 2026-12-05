@@ -167,7 +167,11 @@ public final class IssueListActivity extends BaseActivity {
         rail.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(this);
         rail.addView(chips);
-        statusChip(chips, "", "全部");
+        Button allChip = addQuietButton(chips, "全部任务", () -> {
+            mine = false;
+            selectStatus("", "");
+        });
+        markSelected(allChip, "全部任务", status.isEmpty() && !mine);
         statusChip(chips, "in_progress", "进行中");
         statusChip(chips, "in_review", "待审核");
         Button mineChip = addQuietButton(chips, "指派给我", () -> {
@@ -264,14 +268,22 @@ public final class IssueListActivity extends BaseActivity {
             String identifier = Api.first(issue, "identifier");
             String currentStatus = IssueText.status(issue);
             String subtitle = identifier.isEmpty() ? currentStatus : identifier + " · " + currentStatus;
-            row(Api.first(issue, "title"), subtitle,
+            row(Api.first(issue, "title"), "",
                     () -> startActivityForResult(workspaceScreen(IssueDetailActivity.class)
                             .putExtra("issue_id", id), CHANGED));
             LinearLayout taskRow = (LinearLayout) body.getChildAt(body.getChildCount() - 1);
+            LinearLayout taskState = new LinearLayout(this);
+            taskState.setGravity(Gravity.CENTER_VERTICAL);
+            taskState.setPadding(0, dp(4), 0, 0);
+            taskState.addView(label(subtitle, 13, R.color.muted), new LinearLayout.LayoutParams(0, -2, 1));
             TextView draftMarker = label("草稿", 13, R.color.accent);
+            draftMarker.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            LinearLayout.LayoutParams draftPosition = new LinearLayout.LayoutParams(-2, -2);
+            draftPosition.setMarginStart(dp(8));
             draftMarkers.put(id, draftMarker);
             updateDraftMarker(id, draftMarker);
-            taskRow.addView(draftMarker);
+            taskState.addView(draftMarker, draftPosition);
+            taskRow.addView(taskState, new LinearLayout.LayoutParams(-1, -2));
             TextView metadata = label(issueMetadata(issue, ""), 13, R.color.muted);
             metadata.setPadding(0, dp(3), 0, 0);
             taskRow.addView(metadata);

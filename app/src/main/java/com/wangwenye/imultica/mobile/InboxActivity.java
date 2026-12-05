@@ -30,17 +30,18 @@ public final class InboxActivity extends BaseActivity {
     private static final int UNREAD = 1;
     private static final int ACTIONABLE = 2;
     private static final String[] SECTIONS = {"收件箱", "已归档", "稍后处理"};
-    private static final String[] FILTERS = {"全部", "未读", "待我处理"};
+    private static final String[] FILTERS = {"全部通知", "未读", "待我处理"};
+    private static final int[] FILTER_ORDER = {UNREAD, ACTIONABLE, ALL};
     private static final Pattern TARGET_ID = Pattern.compile("[A-Za-z0-9_-]{1,128}");
 
     private int section = INBOX;
-    private int filter = ALL;
+    private int filter = UNREAD;
     private String cursor;
     private String nextCursor = "";
     private JSONArray items;
     private LinearLayout feed;
     private TextView status;
-    private TextView empty;
+    private LinearLayout empty;
     private Button retry;
     private final Button[] filters = new Button[FILTERS.length];
     private boolean loading;
@@ -55,7 +56,8 @@ public final class InboxActivity extends BaseActivity {
         super.onCreate(state);
         if (state != null) {
             section = state.getInt("section");
-            filter = state.getInt("filter", state.getBoolean("unread") ? UNREAD : ALL);
+            int defaultFilter = state.containsKey("unread") && !state.getBoolean("unread") ? ALL : UNREAD;
+            filter = state.getInt("filter", defaultFilter);
             cursor = state.getString("cursor");
             restoreScroll = state.getInt("scroll");
         }
@@ -108,21 +110,23 @@ public final class InboxActivity extends BaseActivity {
     private void addFilters() {
         LinearLayout strip = new LinearLayout(this);
         strip.setGravity(Gravity.CENTER_VERTICAL);
-        for (int i = 0; i < FILTERS.length; i++) {
-            final int selection = i;
-            filters[i] = quietButton(FILTERS[i], () -> {
-                if (filter == selection) return;
-                filter = selection;
-                updateFilters();
-                renderFeed(0);
-            });
-            filters[i].setPadding(dp(4), dp(6), dp(4), dp(6));
+        for (int selection : FILTER_ORDER) {
+            Button button = quietButton(FILTERS[selection], () -> selectFilter(selection));
+            filters[selection] = button;
+            button.setPadding(dp(4), dp(6), dp(4), dp(6));
             LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, -2, 1);
             size.setMarginEnd(dp(4));
-            strip.addView(filters[i], size);
+            strip.addView(button, size);
         }
         body.addView(strip, new LinearLayout.LayoutParams(-1, -2));
         updateFilters();
+    }
+
+    private void selectFilter(int selection) {
+        if (filter == selection) return;
+        filter = selection;
+        updateFilters();
+        renderFeed(0);
     }
 
     private void updateFilters() {
@@ -251,9 +255,15 @@ public final class InboxActivity extends BaseActivity {
             if (section == ARCHIVED) message = "暂无已归档通知。";
             else if (section == SNOOZED) message = "暂无稍后处理的任务。";
             else if (filter == UNREAD) message = "暂无未读通知。";
-            else if (filter == ACTIONABLE) message = "暂无服务标记为待处理的通知。";
+            else if (filter == ACTIONABLE) message = "暂无待处理通知。";
             else message = "这里还没有通知。";
-            empty = label(message, 15, R.color.muted);
+            empty = new LinearLayout(this);
+            empty.setOrientation(LinearLayout.VERTICAL);
+            empty.addView(label(message, 15, R.color.muted));
+            if (section == INBOX && filter != ALL) {
+                empty.addView(quietButton("查看全部通知", () -> selectFilter(ALL)),
+                        new LinearLayout.LayoutParams(-2, -2));
+            }
             empty.setVisibility(stale ? View.GONE : View.VISIBLE);
             feed.addView(empty);
         }
@@ -290,98 +300,121 @@ public final class InboxActivity extends BaseActivity {
     }
 
     private void addNotification(JSONObject item) {
-        String title = Api.first(item, "issue_title", "title", "issue_identifier");
-        if (title.isEmpty()) title = "通知";
         String id = targetId(item, "id");
         String issue = targetId(item, "issue_id");
-        String resolvedTitle = title;
+        String title = notificationTitle(item, issue);
+        String issueTitle = Api.first(item, "issue_title");
+        if (issueTitle.isEmpty() && !issue.isEmpty()) {
+            issueTitle = Api.first(item, "title");
+        }
+        if (issueTitle.equals(title)) issueTitle = "";
+        String task = taskLabel(Api.first(item, "issue_identifier"), issueTitle);
+        String description = task.isEmpty() ? title : title + " · " + task;
         boolean archived = section == ARCHIVED;
         boolean unread = Boolean.FALSE.equals(item.opt("read"));
-        String note = Api.first(item, "body");
-        String metadata = notificationKind(Api.first(item, "type"));
-        if (actionable(item)) metadata += " · 服务标记待处理";
-        if (unread) metadata = "未读 · " + metadata;
-        for (String part : new String[] {Api.first(item, "issue_identifier"), IssueText.date(Api.first(item, "created_at"))}) {
-            if (!part.isEmpty()) metadata += " · " + part;
-        }
-        addRow(title, metadata, note, unread,
-                () -> openNotification(item, resolvedTitle, issue),
-                id.isEmpty() ? null : () -> showItemOptions(item, resolvedTitle, id, issue, archived));
+        ArrayList<String> metadata = new ArrayList<>();
+        if (unread) metadata.add("未读");
+        if (actionable(item)) metadata.add("待处理");
+        String time = IssueText.date(Api.first(item, "created_at"));
+        if (!time.isEmpty()) metadata.add(time);
+        String preview = Api.first(item, "body");
+        if (preview.equals(title) || preview.equals(issueTitle) || preview.equals(task)) preview = "";
+        addEventRow(title, preview, task, TextUtils.join(" · ", metadata), description, unread,
+                () -> openNotification(item, description, issue),
+                id.isEmpty() ? null : () -> showItemOptions(item, description, id, issue, archived));
     }
 
     private void addSnoozed(JSONObject item) {
         String issue = targetId(item, "issue_id");
         String id = targetId(item, "item_id");
-        String title = Api.first(item, "issue_title", "issue_identifier");
-        if (title.isEmpty()) title = "稍后处理的任务";
-        String resolvedTitle = title;
+        String task = taskLabel(Api.first(item, "issue_identifier"), Api.first(item, "issue_title"));
+        String title = "稍后处理";
+        String description = task.isEmpty() ? title : title + " · " + task;
         String time = IssueText.date(Api.first(item, "snoozed_until"));
-        addRow(title, time.isEmpty() ? "稍后处理" : "恢复时间 · " + time, "", false,
-                () -> openNotification(item, resolvedTitle, issue), id.isEmpty() ? null : () ->
-                        new AlertDialog.Builder(this).setTitle(resolvedTitle)
+        addEventRow(title, "", task, time.isEmpty() ? "" : "恢复时间 · " + time, description, false,
+                () -> openNotification(item, description, issue), id.isEmpty() ? null : () ->
+                        new AlertDialog.Builder(this).setTitle(description)
                                 .setItems(new String[]{"移回收件箱"}, (dialog, which) ->
                                         apply("/" + id + "/unsnooze", new JSONObject()))
                                 .setNegativeButton("返回", null).show());
     }
 
-    private void addRow(String title, String metadata, String preview, boolean unread, Runnable open, Runnable showActions) {
-        LinearLayout card = new LinearLayout(this);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setBackground(shape(unread ? R.color.accent_soft : R.color.surface, R.color.line, 14));
+    private static String taskLabel(String identifier, String title) {
+        if (identifier.isEmpty() || identifier.equals(title)) return title;
+        if (title.isEmpty()) return identifier;
+        return identifier + "  " + title;
+    }
+
+    private void addEventRow(String title, String preview, String task, String metadata, String description,
+                             boolean unread, Runnable open, Runnable showActions) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.TOP);
+        row.setBackgroundColor(getColor(R.color.surface));
         LinearLayout main = new LinearLayout(this);
         main.setOrientation(LinearLayout.VERTICAL);
-        main.setPadding(dp(12), dp(10), dp(4), dp(10));
+        main.setPadding(dp(12), dp(12), showActions == null ? dp(12) : dp(4), dp(12));
         main.setMinimumHeight(dp(48));
         main.setFocusable(true);
         main.setOnClickListener(view -> open.run());
         TypedValue ripple = new TypedValue();
         getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
         main.setForeground(getDrawable(ripple.resourceId));
-        TextView name = label(title, 16, R.color.ink);
+        TextView name = label(title, 16, unread ? R.color.accent : R.color.ink);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
         main.addView(name);
-        TextView context = label(metadata, 13, R.color.muted);
-        context.setPadding(0, dp(3), 0, 0);
-        main.addView(context);
         if (!preview.isEmpty()) {
-            TextView excerpt = label(preview, 14, R.color.ink);
-            excerpt.setPadding(0, dp(4), 0, 0);
-            excerpt.setMaxLines(2);
-            excerpt.setEllipsize(TextUtils.TruncateAt.END);
-            main.addView(excerpt);
+            addEventText(main, preview, 14, R.color.ink, 2);
         }
-        card.addView(main, new LinearLayout.LayoutParams(0, -2, 1));
+        if (!task.isEmpty()) addEventText(main, task, 13, R.color.muted, 2);
+        if (!metadata.isEmpty()) addEventText(main, metadata, 12, R.color.muted, 0);
+        row.addView(main, new LinearLayout.LayoutParams(0, -2, 1));
         if (showActions != null) {
-            Button options = quietButton("选项", showActions);
-            options.setMinWidth(dp(48));
-            options.setContentDescription("通知选项 · " + title);
-            card.addView(options);
+            Button options = quietButton("⋯", showActions);
+            options.setTextSize(20);
+            options.setPadding(0, 0, 0, 0);
+            options.setContentDescription("通知选项 · " + description);
+            row.addView(options, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
-        LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(-1, -2);
-        space.bottomMargin = dp(8);
-        feed.addView(card, space);
+        feed.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        View divider = new View(this);
+        divider.setBackgroundColor(getColor(R.color.line));
+        feed.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
     }
 
-    private static String notificationKind(String type) {
-        switch (type) {
+    private void addEventText(LinearLayout target, String text, int size, int color, int maxLines) {
+        TextView view = label(text, size, color);
+        view.setPadding(0, dp(4), 0, 0);
+        if (maxLines > 0) {
+            view.setMaxLines(maxLines);
+            view.setEllipsize(TextUtils.TruncateAt.END);
+        }
+        target.addView(view);
+    }
+
+    private static String notificationTitle(JSONObject item, String issue) {
+        switch (Api.first(item, "type")) {
             case "new_comment":
-            case "doc_comment": return "回复";
+            case "doc_comment": return "收到回复";
             case "mentioned":
-            case "doc_mentioned": return "提及";
+            case "doc_mentioned": return "有人提及你";
             case "task_failed": return "执行失败";
             case "task_completed":
             case "agent_completed": return "执行完成";
             case "agent_blocked": return "执行受阻";
             case "review_requested": return "审核请求";
             case "app_action_requested":
-            case "app_action_reminder":
-            case "app_connect_requested": return "确认请求";
+            case "app_action_reminder": return "操作确认请求";
+            case "app_connect_requested": return "应用连接请求";
             case "issue_assigned": return "任务指派";
-            case "status_changed": return "状态变更";
-            case "reaction_added": return "表态";
-            default: return "通知";
+            case "status_changed": return "任务状态变更";
+            case "reaction_added": return "收到回应";
+            default:
+                String title = Api.first(item, "title");
+                String task = Api.first(item, "issue_title");
+                if (title.isEmpty() || title.equals(task) || (!issue.isEmpty() && task.isEmpty())) return "通知";
+                return title;
         }
     }
 

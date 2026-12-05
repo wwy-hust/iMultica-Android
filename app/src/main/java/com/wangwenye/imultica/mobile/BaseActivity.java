@@ -1,6 +1,7 @@
 package com.wangwenye.imultica.mobile;
 
 import android.app.Activity;
+import android.app.ActivityOptions;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.ColorStateList;
@@ -399,8 +400,10 @@ abstract class BaseActivity extends Activity {
 
     private void switchWorkspaceTab(Class<? extends Activity> destination) {
         if (isFinishing()) return;
-        startActivity(workspaceScreen(destination).putExtra("workspace_root", true)
-                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
+        Intent tab = workspaceScreen(destination).putExtra("workspace_root", true)
+                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        // Older Android versions can apply a default transition when reordering an existing tab.
+        startActivity(tab, ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle());
     }
 
     @Override
