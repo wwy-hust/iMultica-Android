@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="icon_background">#273F98</color>
+    <color name="page_background">#F4F7F6</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="line">#DCE6E1</color>
+    <color name="ink">#172923</color>
+    <color name="muted">#506760</color>
+    <color name="accent">#115E53</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="accent_soft">#DFEFE8</color>
+    <color name="ripple">#26115E53</color>
+    <color name="primary_ripple">#40FFFFFF</color>
+
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:windowBackground">@color/page_background</item>
+        <item name="android:statusBarColor">@color/surface</item>
+        <item name="android:navigationBarColor">#152622</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

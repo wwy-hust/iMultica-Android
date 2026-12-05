@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.wangwenye.imultica.mobile"
+    android:versionCode="6"
+    android:versionName="2.2.0">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="false">
+        <activity android:name=".LoginActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".InboxActivity" android:exported="false" />
+        <activity android:name=".IssueListActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".BoardActivity" android:exported="false" />
+        <activity android:name=".IssueDetailActivity" android:exported="false"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize" />
+        <activity android:name=".IssueEditorActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".ChatActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".ManageActivity" android:exported="false" />
+        <activity android:name=".RunActivity" android:exported="false" />
+        <activity android:name=".DocsActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".NotificationActivity" android:exported="false" />
+        <activity android:name=".WorkspaceMoreActivity" android:exported="false" />
+        <activity android:name=".SettingsActivity" android:exported="false" />
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

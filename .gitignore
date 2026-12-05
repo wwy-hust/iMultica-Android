@@ -1,0 +1,8 @@
+.DS_Store
+/dist/
+/local.properties
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
