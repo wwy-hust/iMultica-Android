@@ -11,8 +11,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -72,8 +74,10 @@ public final class IssueDetailActivity extends BaseActivity {
     private ScrollView scheduledViewport;
     private JSONArray timelineComments;
     private JSONArray timelineRuns;
+    private JSONObject execution;
     private String progressTask = "";
     private String progress = "";
+    private boolean progressUnavailable;
     private int visibleMessages = CONTEXT_PAGE;
     private boolean contextBusy;
     private boolean resumed;
@@ -89,6 +93,11 @@ public final class IssueDetailActivity extends BaseActivity {
     private Button recipientButton;
     private Button sendButton;
     private TextView sendReceipt;
+    private LinearLayout executionSummary;
+    private TextView executionState;
+    private TextView executionProgress;
+    private Button executionDetails;
+    private String displayedSteerRun = "";
     private String taskDraft = "";
     private String selectedRecipient;
     private String selectedRecipientName = "";
@@ -288,6 +297,7 @@ public final class IssueDetailActivity extends BaseActivity {
         footer.setOrientation(LinearLayout.VERTICAL);
         footer.setPadding(dp(12), 0, dp(12), dp(8));
         footer.setBackgroundColor(getColor(R.color.surface));
+        buildExecutionSummary(footer);
 
         LinearLayout controls = new LinearLayout(this);
         controls.setGravity(Gravity.CENTER_VERTICAL);
@@ -315,6 +325,11 @@ public final class IssueDetailActivity extends BaseActivity {
         taskInput.setPadding(dp(10), dp(8), dp(10), dp(8));
         taskInput.setBackground(shape(R.color.surface, R.color.line, 12));
         taskInput.setText(taskDraft);
+        taskInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable value) { updateTaskComposer(); }
+        });
         entry.addView(taskInput, new LinearLayout.LayoutParams(0, -2, 1));
         sendButton = actionButton("发送", true, this::sendTaskComment);
         LinearLayout.LayoutParams sendParams = new LinearLayout.LayoutParams(-2, -2);
@@ -326,12 +341,75 @@ public final class IssueDetailActivity extends BaseActivity {
         updateTaskComposer();
     }
 
+    private void buildExecutionSummary(LinearLayout footer) {
+        executionSummary = new LinearLayout(this);
+        executionSummary.setGravity(Gravity.CENTER_VERTICAL);
+        executionSummary.setPadding(dp(9), 0, dp(2), 0);
+        executionSummary.setBackground(shape(R.color.page_background, R.color.line, 12));
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        executionState = label("", 14, R.color.ink);
+        executionState.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        executionState.setMaxLines(2);
+        executionState.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(executionState);
+        executionProgress = label("", 12, R.color.muted);
+        executionProgress.setMaxLines(1);
+        executionProgress.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(executionProgress);
+        executionSummary.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        executionDetails = quietButton("执行详情", () -> {
+            cancelPendingJump();
+            if (execution == null) refreshContext();
+            else openRun(IssueContext.runId(execution));
+        });
+        executionSummary.addView(executionDetails);
+        LinearLayout.LayoutParams margin = new LinearLayout.LayoutParams(-1, -2);
+        margin.topMargin = dp(6);
+        footer.addView(executionSummary, margin);
+        updateExecutionSummary();
+    }
+
+    private void updateExecutionSummary() {
+        if (executionSummary == null) return;
+        executionSummary.setVisibility(execution != null || runsUnavailable ? View.VISIBLE : View.GONE);
+        String action = execution == null ? "重试" : "执行详情";
+        if (!TextUtils.equals(executionDetails.getText(), action)) executionDetails.setText(action);
+        if (execution == null) {
+            executionState.setText("执行状态暂未更新");
+            executionProgress.setVisibility(View.GONE);
+            return;
+        }
+        String status = IssueContext.runState(Api.first(execution, "status"));
+        String agent = executionAgent(execution);
+        String state = (runsUnavailable ? "上次确认 · " : "执行 · ") + status;
+        if (!agent.isEmpty()) state += " · " + agent;
+        if (!TextUtils.equals(executionState.getText(), state)) executionState.setText(state);
+        String latest = IssueContext.runId(execution).equals(progressTask) ? progress : "";
+        if (!latest.isEmpty() && (runsUnavailable || progressUnavailable)) latest = "上次进展 · " + latest;
+        if (latest.isEmpty() && progressUnavailable) latest = "进度暂未更新";
+        if (latest.isEmpty()) latest = IssueText.date(IssueContext.runTime(execution));
+        if (!TextUtils.equals(executionProgress.getText(), latest)) executionProgress.setText(latest);
+        executionProgress.setVisibility(latest.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private String executionAgent(JSONObject run) {
+        String name = IssueContext.agentName(run);
+        if (!name.isEmpty()) return name;
+        return agentNames.getOrDefault(Api.first(run, "agent_id"), "");
+    }
+
     private void saveTaskInput() {
         if (taskInput != null) taskDraft = taskInput.getText().toString();
         taskInput = null;
         recipientButton = null;
         sendButton = null;
         sendReceipt = null;
+        executionSummary = null;
+        executionState = null;
+        executionProgress = null;
+        executionDetails = null;
+        displayedSteerRun = "";
         choosingRecipient = false;
     }
 
@@ -350,10 +428,19 @@ public final class IssueDetailActivity extends BaseActivity {
     private void updateTaskComposer() {
         if (taskInput == null) return;
         String agent = recipient();
-        String scope = agent.isEmpty() ? "任务评论 · 选择对象" : "发给 " + recipientName(agent);
-        if (!agent.isEmpty() && !runningTaskFor(agent).isEmpty()) scope += " · 追加到当前执行";
-        recipientButton.setText(scope);
-        recipientButton.setContentDescription(scope + "，更改发送对象");
+        String scope = agent.isEmpty() ? "按任务规则发表评论" : "发给 " + recipientName(agent);
+        displayedSteerRun = "";
+        if (!agent.isEmpty()) {
+            boolean retry = commentKey != null && commentParent == null && agent.equals(commentAgent)
+                    && taskInput.getText().toString().trim().equals(commentText);
+            displayedSteerRun = retry ? (commentRun == null ? "" : commentRun) : supplementaryRunFor(agent);
+            if (retry) scope += " · 重试原请求";
+            else if (!displayedSteerRun.isEmpty()) scope += " · 优先追加到当前执行";
+        }
+        if (!TextUtils.equals(recipientButton.getText(), scope)) {
+            recipientButton.setText(scope);
+            recipientButton.setContentDescription(scope + "，更改发送对象");
+        }
         recipientButton.setEnabled(!sendingTaskComment && !choosingRecipient);
         taskInput.setHint(agent.isEmpty() ? "输入任务评论" : "写下想让智能体继续做的事");
         taskInput.setEnabled(!sendingTaskComment);
@@ -373,7 +460,7 @@ public final class IssueDetailActivity extends BaseActivity {
             ArrayList<String> ids = new ArrayList<>();
             ArrayList<String> names = new ArrayList<>();
             ids.add("");
-            names.add("仅发表任务评论");
+            names.add("按任务规则发表评论");
             String assigned = assignedAgent();
             if (!assigned.isEmpty()) {
                 ids.add(null);
@@ -408,19 +495,13 @@ public final class IssueDetailActivity extends BaseActivity {
                 }).setNegativeButton("取消", null).show();
     }
 
-    private String runningTaskFor(String agent) {
-        if (runsUnavailable) return "";
-        for (int i = 0; timelineRuns != null && i < timelineRuns.length(); i++) {
-            JSONObject task = timelineRuns.optJSONObject(i);
-            if (task != null && !task.optBoolean("restricted") && agent.equals(Api.first(task, "agent_id"))
-                    && "running".equals(Api.first(task, "status"))) return Api.first(task, "id", "task_id");
-        }
-        return "";
+    private String supplementaryRunFor(String agent) {
+        return runsUnavailable ? "" : IssueContext.supplementRun(timelineRuns, agent);
     }
 
     private void actions() {
         cancelPendingJump();
-        String[] labels = {"写评论", "刷新任务和上下文", "编辑标题和描述", "修改状态", "修改优先级",
+        String[] labels = {"按任务规则发表评论", "刷新任务和上下文", "编辑标题和描述", "修改状态", "修改优先级",
                 "指派负责人", "设置任务日期", "管理任务标签", "附件", "子任务和关联 PR", "执行记录"};
         Runnable[] controls = {() -> commentDialog(null), this::show,
                 () -> startActivityForResult(workspaceScreen(IssueEditorActivity.class).putExtra("issue_id", id), EDIT),
@@ -452,8 +533,7 @@ public final class IssueDetailActivity extends BaseActivity {
         contextBusy = true;
         run(() -> IssueContext.fetch(api, path()), update -> {
             contextBusy = false;
-            boolean changed = update.commentsUnavailable != commentsUnavailable
-                    || update.runsUnavailable != runsUnavailable;
+            boolean changed = update.commentsUnavailable != commentsUnavailable;
             commentsUnavailable = update.commentsUnavailable;
             runsUnavailable = update.runsUnavailable;
             if (update.comments != null) {
@@ -464,12 +544,16 @@ public final class IssueDetailActivity extends BaseActivity {
                 }
             }
             if (update.runs != null) {
-                changed |= different(timelineRuns, update.runs)
-                        || !progressTask.equals(update.progressTask) || !progress.equals(update.progress);
+                changed |= !IssueContext.sameCompletedReplies(timelineRuns, update.runs);
                 timelineRuns = update.runs;
+                execution = update.execution;
+                if (!progressTask.equals(update.progressTask) || !update.progressUnavailable) {
+                    progress = update.progress;
+                }
                 progressTask = update.progressTask;
-                progress = update.progress;
+                progressUnavailable = update.progressUnavailable;
             }
+            updateExecutionSummary();
             updateTaskComposer();
             if (changed) renderContext();
             if (jumpOnRefresh && !commentsUnavailable) {
@@ -490,14 +574,15 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private boolean hasActiveRun() {
         for (int i = 0; timelineRuns != null && i < timelineRuns.length(); i++) {
-            if (IssueContext.isActive(Api.first(timelineRuns.optJSONObject(i), "status"))) return true;
+            JSONObject run = timelineRuns.optJSONObject(i);
+            if (IssueContext.canShowRun(run) && IssueContext.isActive(Api.first(run, "status"))) return true;
         }
         return false;
     }
 
     private void loadAgentNames() {
         if (namesLoaded || loadingAgentNames || !contextVisible()) return;
-        boolean needed = "agent".equals(Api.first(cached, "assignee_type"));
+        boolean needed = execution != null || "agent".equals(Api.first(cached, "assignee_type"));
         for (IssueContext.Item item : IssueContext.combine(timelineComments, timelineRuns)) {
             if (item.run || ("agent".equals(Api.first(item.data, "actor_type"))
                     && Api.first(item.data, "actor_name").isEmpty())) {
@@ -517,6 +602,7 @@ public final class IssueDetailActivity extends BaseActivity {
                 if (!id.isEmpty() && !name.isEmpty()) agentNames.put(id, name);
             }
             if (!agentNames.isEmpty()) {
+                updateExecutionSummary();
                 showOwner();
                 updateTaskComposer();
                 renderContext();
@@ -539,21 +625,18 @@ public final class IssueDetailActivity extends BaseActivity {
         if (inboxTargetUnavailable) {
             contextRows.addView(label("关联消息不可用，已打开任务。", 14, R.color.muted));
         }
-        if (commentsUnavailable || runsUnavailable) {
-            String message = commentsUnavailable && runsUnavailable ? "上下文暂时无法更新"
-                    : commentsUnavailable ? "评论暂时无法更新" : "执行进度暂时无法更新";
+        if (commentsUnavailable) {
             Button retry = new Button(this, null, android.R.attr.borderlessButtonStyle);
-            retry.setText(message + "，点按重试");
+            retry.setText("评论暂时无法更新，点按重试");
             retry.setAllCaps(false);
             retry.setOnClickListener(view -> refreshContext());
             contextRows.addView(retry, new LinearLayout.LayoutParams(-1, -2));
         }
-        if (items.isEmpty() && !commentsUnavailable && !runsUnavailable) {
-            String message = timelineComments == null || timelineRuns == null ? "正在载入上下文…" : "还没有评论或智能体回复。";
+        if (items.isEmpty() && !commentsUnavailable) {
+            String message = timelineComments == null ? "正在载入上下文…" : "还没有评论或智能体回复。";
             contextRows.addView(label(message, 14, R.color.muted));
         }
         int first = Math.max(0, items.size() - visibleMessages);
-        // Active executions are listed after replies. Keep the newest reply in the visible page.
         for (int i = items.size() - 1; i >= 0; i--) {
             if (isConversation(items.get(i))) {
                 first = Math.min(first, i);
@@ -615,8 +698,7 @@ public final class IssueDetailActivity extends BaseActivity {
     }
 
     private static boolean isConversation(IssueContext.Item item) {
-        return item.run ? !IssueContext.isActive(Api.first(item.data, "status"))
-                : !"system".equals(Api.first(item.data, "actor_type"));
+        return item.run || !"system".equals(Api.first(item.data, "actor_type"));
     }
 
     private static String cardKey(IssueContext.Item item) {
@@ -648,9 +730,6 @@ public final class IssueDetailActivity extends BaseActivity {
             name = agentNames.getOrDefault(id, "智能体");
         }
         if (name.isEmpty()) name = "system".equals(actor) ? "系统" : "成员";
-        String status = Api.first(json, "status");
-        boolean active = item.run && IssueContext.isActive(status);
-
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(14), dp(10), dp(14), dp(8));
@@ -659,17 +738,16 @@ public final class IssueDetailActivity extends BaseActivity {
         background.setCornerRadius(dp(12));
         background.setStroke(dp(1), getColor(R.color.line));
         boolean highlighted = inboxHighlight != null && inboxHighlight.equals(cardKey(item));
-        card.setBackground(active || highlighted ? shape(R.color.accent_soft, R.color.line, 14) : background);
+        card.setBackground(highlighted ? shape(R.color.accent_soft, R.color.line, 14) : background);
         TextView header = label(name, 15, R.color.ink);
         header.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         card.addView(header);
         String when = IssueText.date(item.when);
-        String detail = active ? activeLabel(status) : agent ? "智能体回复" : "任务评论";
+        String detail = agent ? "智能体回复" : "任务评论";
         if (!item.run && !Api.first(json, "parent_id").isEmpty()) detail += " · 线程回复";
         if (highlighted) detail += " · 关联通知";
         card.addView(label(detail + (when.isEmpty() ? "" : "  ·  " + when), 13, R.color.muted));
-        String message = active && item.taskId().equals(progressTask) ? progress : item.content;
-        if (!message.isEmpty()) addMarkdown(card, message);
+        if (!item.content.isEmpty()) addMarkdown(card, item.content);
         JSONArray attachments = json.optJSONArray("attachments");
         for (int i = 0; attachments != null && i < attachments.length(); i++) {
             JSONObject attachment = attachments.optJSONObject(i);
@@ -680,20 +758,12 @@ public final class IssueDetailActivity extends BaseActivity {
         LinearLayout actions = new LinearLayout(this);
         String commentId = item.run ? "" : Api.first(json, "id");
         if (!commentId.isEmpty()) contextAction(actions, "回复", () -> commentDialog(commentId));
-        if (!item.taskId().isEmpty()) {
-            contextAction(actions, active ? "查看运行进度" : "查看执行记录", () -> openRun(item.taskId(), status));
-        }
+        if (item.run) contextAction(actions, "查看执行记录", () -> openRun(item.taskId()));
         if (actions.getChildCount() > 0) card.addView(actions, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.topMargin = dp(8);
         contextRows.addView(card, params);
         return card;
-    }
-
-    private String activeLabel(String status) {
-        if ("dispatched".equals(status)) return "已派发";
-        if ("waiting_local_directory".equals(status)) return "等待运行目录";
-        return IssueText.runStatus(status);
     }
 
     private void cardButton(LinearLayout parent, String title, Runnable action) {
@@ -799,9 +869,17 @@ public final class IssueDetailActivity extends BaseActivity {
         }
     }
 
-    private void openRun(String task, String status) {
-        startActivityForResult(workspaceScreen(RunActivity.class).putExtra("task_id", task)
-                .putExtra("issue_id", id).putExtra("run_status", status), EDIT);
+    private void openRun(String task) {
+        Intent intent = workspaceScreen(RunActivity.class).putExtra("task_id", task)
+                .putExtra("issue_id", id);
+        for (int i = 0; timelineRuns != null && i < timelineRuns.length(); i++) {
+            JSONObject run = timelineRuns.optJSONObject(i);
+            if (task.equals(IssueContext.runId(run))) {
+                intent.putExtra("run_agent_name", executionAgent(run));
+                break;
+            }
+        }
+        startActivityForResult(intent, EDIT);
     }
 
     private void statusPicker() {
@@ -982,7 +1060,7 @@ public final class IssueDetailActivity extends BaseActivity {
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(22), dp(8), dp(22), 0);
         panel.addView(edit, new LinearLayout.LayoutParams(-1, -2));
-        String title = parent == null ? "写评论" : "回复评论";
+        String title = parent == null ? "按任务规则发表评论" : "按任务规则回复评论";
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(title)
                 .setView(panel).setNegativeButton("返回", null).setPositiveButton("发送", null).create();
         dialog.setOnDismissListener(ignored -> {
@@ -999,7 +1077,7 @@ public final class IssueDetailActivity extends BaseActivity {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
             dialog.setCancelable(false);
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
-            submitComment(parent, "", "", message, comment -> {
+            submitComment(parent, "", "", "", message, comment -> {
                 dialog.setOnDismissListener(null);
                 dialog.dismiss();
                 composing = null;
@@ -1022,10 +1100,11 @@ public final class IssueDetailActivity extends BaseActivity {
             return;
         }
         String agent = recipient();
+        String steer = displayedSteerRun;
         sendingTaskComment = true;
         receipt = "";
         updateTaskComposer();
-        submitComment(null, agent, recipientName(agent), message, comment -> {
+        submitComment(null, agent, recipientName(agent), steer, message, comment -> {
             sendingTaskComment = false;
             taskDraft = "";
             taskInput.setText("");
@@ -1045,7 +1124,7 @@ public final class IssueDetailActivity extends BaseActivity {
         });
     }
 
-    private void submitComment(String parent, String agent, String agentName, String message,
+    private void submitComment(String parent, String agent, String agentName, String steer, String message,
                                Consumer<JSONObject> success, Consumer<Throwable> failure) {
         if (commentKey == null || !message.equals(commentText) || !Objects.equals(parent, commentParent)
                 || !agent.equals(commentAgent)) {
@@ -1055,7 +1134,7 @@ public final class IssueDetailActivity extends BaseActivity {
             commentParent = parent;
             commentText = message;
             commentAgent = agent;
-            commentRun = agent.isEmpty() ? "" : runningTaskFor(agent);
+            commentRun = steer;
         }
         UUID key = commentKey;
         String content = commentBody;
@@ -1065,7 +1144,9 @@ public final class IssueDetailActivity extends BaseActivity {
             JSONObject data = new JSONObject().put("content", content).put("type", "comment");
             if (parent != null && !parent.isEmpty()) data.put("parent_id", parent);
             if (!runToSteer.isEmpty()) data.put("steer_task_ids", new JSONArray().put(runToSteer));
-            return Api.object(api.postWithIdempotency(path() + "/comments", data, key));
+            JSONObject response = Api.object(api.postWithIdempotency(path() + "/comments", data, key));
+            if (Api.first(response, "id").isEmpty()) throw new java.io.IOException("评论发布结果待确认。");
+            return response;
         }, comment -> {
             mutating = false;
             commentKey = null;
@@ -1193,12 +1274,12 @@ public final class IssueDetailActivity extends BaseActivity {
             if (items.length() == 0) text("暂无执行记录。");
             for (int i = 0; i < items.length(); i++) {
                 JSONObject item = items.optJSONObject(i);
+                if (!IssueContext.canShowRun(item)) continue;
                 String task = Api.first(item, "id", "task_id");
                 String status = Api.first(item, "status");
                 if (task.isEmpty()) continue;
-                row(IssueText.runStatus(status), IssueText.date(Api.first(item, "created_at")), () ->
-                        startActivityForResult(workspaceScreen(RunActivity.class).putExtra("task_id", task)
-                                .putExtra("issue_id", id).putExtra("run_status", status), EDIT));
+                row(IssueContext.runState(status), IssueText.date(IssueContext.runTime(item)),
+                        () -> openRun(task));
             }
         });
     }

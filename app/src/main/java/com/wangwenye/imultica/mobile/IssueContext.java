@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -18,8 +19,10 @@ final class IssueContext {
     static final class Updates {
         JSONArray comments;
         JSONArray runs;
+        JSONObject execution;
         String progressTask = "";
         String progress = "";
+        boolean progressUnavailable;
         boolean commentsUnavailable;
         boolean runsUnavailable;
     }
@@ -36,29 +39,22 @@ final class IssueContext {
         } catch (Exception failure) {
             updates.runsUnavailable = true;
         }
-        if (updates.runs != null) {
-            JSONObject latest = null;
-            for (int i = 0; i < updates.runs.length(); i++) {
-                JSONObject item = updates.runs.optJSONObject(i);
-                if (item == null || item.optBoolean("restricted")
-                        || !"running".equals(Api.first(item, "status"))) continue;
-                if (latest == null || time(Api.first(item, "created_at"))
-                        .isAfter(time(Api.first(latest, "created_at")))) latest = item;
-            }
-            updates.progressTask = Api.first(latest, "id", "task_id");
+        updates.execution = preferredRun(updates.runs);
+        if ("running".equals(Api.first(updates.execution, "status"))) {
+            updates.progressTask = runId(updates.execution);
             if (!updates.progressTask.isEmpty()) {
                 try {
                     updates.progress = latestProgress(entries(
                             api.get("/api/tasks/" + Api.segment(updates.progressTask) + "/messages"), "messages"));
                 } catch (Exception ignored) {
-                    // The run state remains visible when its transcript is unavailable.
+                    updates.progressUnavailable = true;
                 }
             }
         }
         return updates;
     }
 
-    private static JSONArray entries(Object response, String... keys) throws IOException {
+    static JSONArray entries(Object response, String... keys) throws IOException {
         if (response instanceof JSONArray) return (JSONArray) response;
         JSONObject value = Api.object(response);
         for (String key : keys) {
@@ -125,21 +121,100 @@ final class IssueContext {
         }
         for (int i = 0; runs != null && i < runs.length(); i++) {
             JSONObject task = runs.optJSONObject(i);
-            if (task == null || task.optBoolean("restricted") || "quick_create".equals(Api.first(task, "kind"))) continue;
-            String id = Api.first(task, "id", "task_id");
-            String state = Api.first(task, "status");
-            if (id.isEmpty()) continue;
-            boolean active = isActive(state);
-            if (!active && (published.contains(id) || !"completed".equals(state))) continue;
-            String result = active ? "" : Api.first(task.optJSONObject("result"), "comment");
-            if (!active && result.trim().isEmpty()) continue;
-            String when = active ? Api.first(task, "created_at", "started_at")
-                    : Api.first(task, "completed_at", "created_at");
-            items.add(new Item(task, true, result, when));
+            String id = runId(task);
+            String reply = completedReply(task);
+            if (!reply.isEmpty() && !published.contains(id)) {
+                items.add(new Item(task, true, reply, Api.first(task, "completed_at", "created_at")));
+            }
         }
-        items.sort(Comparator.comparing((Item item) -> item.run && isActive(Api.first(item.data, "status")))
-                .thenComparing(item -> time(item.when)));
+        items.sort(Comparator.comparing((Item item) -> time(item.when))
+                .thenComparing(item -> Api.first(item.data, "id", "task_id")));
         return items;
+    }
+
+    static boolean sameCompletedReplies(JSONArray first, JSONArray second) {
+        return completedReplyKeys(first).equals(completedReplyKeys(second));
+    }
+
+    private static List<List<String>> completedReplyKeys(JSONArray runs) {
+        List<List<String>> keys = new ArrayList<>();
+        for (int i = 0; runs != null && i < runs.length(); i++) {
+            JSONObject run = runs.optJSONObject(i);
+            String reply = completedReply(run);
+            if (!reply.isEmpty()) keys.add(Arrays.asList(runId(run), reply,
+                    Api.first(run, "agent_id"), Api.first(run, "completed_at", "created_at")));
+        }
+        keys.sort(Comparator.comparing(key -> key.get(0)));
+        return keys;
+    }
+
+    private static String completedReply(JSONObject run) {
+        if (!isDialogueRun(run) || !"completed".equals(Api.first(run, "status"))) return "";
+        String reply = Api.first(run.optJSONObject("result"), "comment");
+        return reply.trim().isEmpty() ? "" : reply;
+    }
+
+    static JSONObject preferredRun(JSONArray runs) {
+        JSONObject preferred = null;
+        for (int i = 0; runs != null && i < runs.length(); i++) {
+            JSONObject run = runs.optJSONObject(i);
+            if (isDialogueRun(run) && (preferred == null || compareRuns(run, preferred) > 0)) preferred = run;
+        }
+        return preferred;
+    }
+
+    static String supplementRun(JSONArray runs, String agent) {
+        JSONObject selected = null;
+        for (int i = 0; runs != null && i < runs.length(); i++) {
+            JSONObject run = runs.optJSONObject(i);
+            if (isDialogueRun(run) && run.optBoolean("can_supplement")
+                    && "running".equals(Api.first(run, "status")) && agent.equals(Api.first(run, "agent_id"))
+                    && (selected == null || compareRuns(run, selected) > 0)) {
+                selected = run;
+            }
+        }
+        return runId(selected);
+    }
+
+    static boolean canShowRun(JSONObject run) {
+        return run != null && !run.optBoolean("restricted") && !runId(run).isEmpty();
+    }
+
+    private static boolean isDialogueRun(JSONObject run) {
+        return canShowRun(run) && !"quick_create".equals(Api.first(run, "kind"));
+    }
+
+    static String runId(JSONObject run) {
+        return Api.first(run, "id", "task_id");
+    }
+
+    static String runTime(JSONObject run) {
+        String status = Api.first(run, "status");
+        return isActive(status) ? Api.first(run, "started_at", "dispatched_at", "created_at")
+                : Api.first(run, "completed_at", "created_at");
+    }
+
+    static String runState(String status) {
+        if ("dispatched".equals(status)) return "已派发";
+        if ("waiting_local_directory".equals(status)) return "等待运行目录";
+        return status.isEmpty() ? "状态待确认" : IssueText.runStatus(status);
+    }
+
+    static String agentName(JSONObject run) {
+        return run == null ? "" : Api.first(run.optJSONObject("agent"), "name");
+    }
+
+    private static int compareRuns(JSONObject one, JSONObject two) {
+        int comparison = Integer.compare(runRank(one), runRank(two));
+        if (comparison != 0) return comparison;
+        comparison = time(runTime(one)).compareTo(time(runTime(two)));
+        return comparison != 0 ? comparison : runId(one).compareTo(runId(two));
+    }
+
+    private static int runRank(JSONObject run) {
+        String status = Api.first(run, "status");
+        if ("running".equals(status)) return 3;
+        return isActive(status) ? 2 : 1;
     }
 
     static boolean isActive(String status) {
@@ -155,7 +230,7 @@ final class IssueContext {
             JSONObject message = messages.optJSONObject(i);
             if (message == null || message.optBoolean("details_hidden")) continue;
             String kind = Api.first(message, "type");
-            if (!"text".equals(kind) && !"thinking".equals(kind) && !"error".equals(kind)) continue;
+            if (!"text".equals(kind) && !"error".equals(kind)) continue;
             if (Api.first(message, "content").trim().isEmpty()) continue;
             long next = message.optLong("seq", i);
             if (next < sequence) continue;
