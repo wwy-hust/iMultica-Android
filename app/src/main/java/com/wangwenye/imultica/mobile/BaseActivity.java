@@ -19,6 +19,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -172,6 +173,18 @@ abstract class BaseActivity extends Activity {
         button.setTextSize(22);
         button.setPadding(0, 0, 0, 0);
         button.setContentDescription(description);
+        toolbar.addView(button, new LinearLayout.LayoutParams(dp(48), dp(48)));
+    }
+
+    protected void toolbarIcon(int icon, String description, Runnable action) {
+        ImageButton button = new ImageButton(this);
+        TypedValue ripple = new TypedValue();
+        getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, ripple, true);
+        button.setBackgroundResource(ripple.resourceId);
+        button.setImageResource(icon);
+        button.setImageTintList(ColorStateList.valueOf(getColor(R.color.accent)));
+        button.setContentDescription(description);
+        button.setOnClickListener(view -> action.run());
         toolbar.addView(button, new LinearLayout.LayoutParams(dp(48), dp(48)));
     }
 

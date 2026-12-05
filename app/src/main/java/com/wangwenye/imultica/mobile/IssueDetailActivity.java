@@ -5,7 +5,6 @@ import android.app.DatePickerDialog;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -13,6 +12,7 @@ import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Layout;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
@@ -25,11 +25,13 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -64,6 +66,18 @@ public final class IssueDetailActivity extends BaseActivity {
     private final Map<String, JSONObject> submittedComments = new LinkedHashMap<>();
     private final Map<String, String> sentReceipts = new LinkedHashMap<>();
     private final Map<String, View> contextCards = new LinkedHashMap<>();
+    private List<IssueContext.Item> contextItems = Collections.emptyList();
+    private IssueMessageSearch messageSearch;
+    private boolean restoreMessageSearch;
+    private String lastSearchQuery = "";
+    private Bundle lastSearchPosition;
+    private String searchTarget;
+    private String searchTerm = "";
+    private int searchNavigation;
+    private int newerSearchMessages = CONTEXT_PAGE / 2;
+    private boolean searchJumpPending;
+    private TextView searchMatchedBody;
+    private int searchMatchOffset;
     private LinearLayout contextRows;
     private View latestRow;
     private View latestConversation;
@@ -139,6 +153,13 @@ public final class IssueDetailActivity extends BaseActivity {
             visibleMessages = Math.max(CONTEXT_PAGE, state.getInt("visible_messages", CONTEXT_PAGE));
             openAtLatest = state.getBoolean("open_at_latest", true);
             explicitLatest = state.getBoolean("explicit_latest");
+            restoreMessageSearch = state.getBoolean("message_search_open");
+            lastSearchQuery = state.getString("message_search_query", "");
+            lastSearchPosition = state.getBundle("message_search_position");
+            searchTarget = state.getString("message_search_target");
+            searchTerm = state.getString("message_search_term", "");
+            newerSearchMessages = state.getInt("message_search_newer", CONTEXT_PAGE / 2);
+            searchJumpPending = state.getBoolean("message_search_pending");
             String anchor = state.getString("context_anchor");
             if (anchor != null) {
                 viewportToRestore = new Viewport(anchor, state.getInt("context_offset"), state.getInt("context_scroll"));
@@ -179,6 +200,14 @@ public final class IssueDetailActivity extends BaseActivity {
         state.putInt("visible_messages", visibleMessages);
         state.putBoolean("open_at_latest", openAtLatest);
         state.putBoolean("explicit_latest", explicitLatest || jumpOnRefresh);
+        state.putBoolean("message_search_open", restoreMessageSearch || messageSearch != null);
+        state.putString("message_search_query", messageSearch == null ? lastSearchQuery : messageSearch.query());
+        state.putBundle("message_search_position",
+                messageSearch == null ? lastSearchPosition : messageSearch.savePosition());
+        state.putString("message_search_target", searchTarget);
+        state.putString("message_search_term", searchTerm);
+        state.putInt("message_search_newer", newerSearchMessages);
+        state.putBoolean("message_search_pending", searchJumpPending);
         Viewport viewport = viewportToRestore;
         if (viewport == null && !openAtLatest && !explicitLatest && contextVisible()) viewport = captureViewport();
         if (viewport != null) {
@@ -212,6 +241,12 @@ public final class IssueDetailActivity extends BaseActivity {
         resumed = false;
         contextHandler.removeCallbacks(refreshTick);
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (messageSearch != null) messageSearch.dismiss();
+        super.onDestroy();
     }
 
     private String path() {
@@ -248,6 +283,7 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void render(JSONObject issue) {
         toolbarIdentity(Api.first(issue, "identifier"), Api.first(issue, "title"));
+        toolbarIcon(android.R.drawable.ic_menu_search, "搜索任务对话", this::showMessageSearch);
         toolbarOverflow("更多操作", this::actions);
         scroll.setOnTouchListener((view, event) -> {
             int action = event.getActionMasked();
@@ -269,6 +305,10 @@ public final class IssueDetailActivity extends BaseActivity {
         buildTaskComposer();
         renderContext();
         refreshContext();
+        if (restoreMessageSearch) {
+            restoreMessageSearch = false;
+            showMessageSearch();
+        }
     }
 
     private void showDescription(JSONObject issue) {
@@ -591,7 +631,8 @@ public final class IssueDetailActivity extends BaseActivity {
         contextBusy = true;
         run(() -> IssueContext.fetch(api, path()), update -> {
             contextBusy = false;
-            boolean changed = update.commentsUnavailable != commentsUnavailable;
+            boolean changed = update.commentsUnavailable != commentsUnavailable
+                    || update.runsUnavailable != runsUnavailable;
             commentsUnavailable = update.commentsUnavailable;
             runsUnavailable = update.runsUnavailable;
             if (update.comments != null) {
@@ -676,9 +717,12 @@ public final class IssueDetailActivity extends BaseActivity {
         rememberViewport();
         latestRow = null;
         latestConversation = null;
+        searchMatchedBody = null;
         contextCards.clear();
         contextRows.removeAllViews();
         List<IssueContext.Item> items = IssueContext.combine(visibleComments(), timelineRuns);
+        contextItems = items;
+        updateMessageSearch();
         resolveInboxAnchor(items);
         if (inboxTargetUnavailable) {
             contextRows.addView(label("关联消息不可用，已打开任务。", 14, R.color.muted));
@@ -694,8 +738,10 @@ public final class IssueDetailActivity extends BaseActivity {
             String message = timelineComments == null ? "正在载入上下文…" : "还没有评论或智能体回复。";
             contextRows.addView(label(message, 14, R.color.muted));
         }
-        int first = Math.max(0, items.size() - visibleMessages);
-        for (int i = items.size() - 1; i >= 0; i--) {
+        int searchIndex = findSearchTarget(items);
+        int end = searchIndex < 0 ? items.size() : Math.min(items.size(), searchIndex + 1 + newerSearchMessages);
+        int first = Math.max(0, end - visibleMessages);
+        for (int i = end - 1; i >= 0; i--) {
             if (isConversation(items.get(i))) {
                 first = Math.min(first, i);
                 break;
@@ -715,20 +761,98 @@ public final class IssueDetailActivity extends BaseActivity {
             earlier.setAllCaps(false);
             earlier.setOnClickListener(view -> {
                 cancelPendingJump();
-                viewportToRestore = new Viewport("", 0, scroll.getScrollY());
+                viewportToRestore = captureViewport();
                 visibleMessages += CONTEXT_PAGE;
                 renderContext();
             });
             contextRows.addView(earlier, new LinearLayout.LayoutParams(-1, -2));
         }
-        for (int i = first; i < items.size(); i++) {
+        for (int i = first; i < end; i++) {
             IssueContext.Item item = items.get(i);
             latestRow = renderContextItem(item);
             String key = cardKey(item);
             if (!key.isEmpty()) contextCards.put(key, latestRow);
             if (isConversation(item)) latestConversation = latestRow;
         }
+        if (end < items.size()) {
+            cardButton(contextRows, "显示更新的消息（" + (items.size() - end) + " 条）", () -> {
+                cancelPendingJump();
+                viewportToRestore = captureViewport();
+                int added = Math.min(CONTEXT_PAGE, items.size() - end);
+                newerSearchMessages += added;
+                visibleMessages += added;
+                renderContext();
+            });
+        }
         scheduleViewport();
+    }
+
+    private void showMessageSearch() {
+        if (!contextVisible() || messageSearch != null) return;
+        IssueMessageSearch search = new IssueMessageSearch(this, lastSearchQuery, lastSearchPosition,
+                this::revealSearchMessage);
+        messageSearch = search;
+        search.setOnDismissListener(dialog -> {
+            lastSearchQuery = search.query();
+            lastSearchPosition = search.savePosition();
+            messageSearch = null;
+        });
+        search.show();
+        updateMessageSearch();
+    }
+
+    private void updateMessageSearch() {
+        if (messageSearch == null || !messageSearch.isShowing()) return;
+        List<IssueMessageSearch.Entry> entries = new ArrayList<>();
+        for (IssueContext.Item item : contextItems) {
+            String key = cardKey(item);
+            if (key.isEmpty() || !isConversation(item)) continue;
+            entries.add(new IssueMessageSearch.Entry(key, messageAuthor(item), IssueText.date(item.when), item.content));
+        }
+        messageSearch.update(entries, timelineComments != null || timelineRuns != null,
+                commentsUnavailable || runsUnavailable);
+    }
+
+    private void revealSearchMessage(String key, String term) {
+        cancelPendingJump();
+        searchNavigation++;
+        searchTarget = key;
+        searchTerm = term;
+        newerSearchMessages = CONTEXT_PAGE / 2;
+        visibleMessages = CONTEXT_PAGE;
+        searchJumpPending = true;
+        viewportToRestore = new Viewport(key, 0, scroll.getScrollY());
+        renderContext();
+    }
+
+    private int findSearchTarget(List<IssueContext.Item> items) {
+        if (searchTarget == null) return -1;
+        for (int i = 0; i < items.size(); i++) {
+            if (searchTarget.equals(cardKey(items.get(i)))) return i;
+        }
+        if (timelineComments == null || commentsUnavailable) return -1;
+        if (searchTarget.startsWith("run/")) {
+            java.util.regex.Pattern term = IssueMessageSearch.pattern(searchTerm);
+            for (int i = 0; i < items.size(); i++) {
+                IssueContext.Item item = items.get(i);
+                if (item.run || !"agent".equals(Api.first(item.data, "actor_type"))
+                        || !searchTarget.equals("run/" + item.taskId()) || cardKey(item).isEmpty()) continue;
+                CharSequence body = IssueMarkdown.render(item.content, getColor(R.color.page_background));
+                if (IssueMessageSearch.find(term, body) < 0
+                        && IssueMessageSearch.find(term, messageAuthor(item)) < 0) continue;
+                String replacement = cardKey(item);
+                if (viewportToRestore != null && searchTarget.equals(viewportToRestore.key)) {
+                    viewportToRestore = new Viewport(replacement, viewportToRestore.offset, viewportToRestore.scrollY);
+                }
+                searchTarget = replacement;
+                return i;
+            }
+            if (timelineRuns == null || runsUnavailable) return -1;
+        }
+        if (searchJumpPending) Toast.makeText(this, "这条消息已不可用", Toast.LENGTH_SHORT).show();
+        searchTarget = null;
+        searchJumpPending = false;
+        return -1;
     }
 
     private void resolveInboxAnchor(List<IssueContext.Item> items) {
@@ -778,25 +902,29 @@ public final class IssueDetailActivity extends BaseActivity {
         return visible;
     }
 
+    private String messageAuthor(IssueContext.Item item) {
+        String name = item.run ? IssueContext.agentName(item.data) : Api.first(item.data, "actor_name");
+        if (!name.isEmpty()) return name;
+        String actor = Api.first(item.data, "actor_type");
+        if (item.run || "agent".equals(actor)) {
+            String id = item.run ? Api.first(item.data, "agent_id") : Api.first(item.data, "actor_id");
+            return agentNames.getOrDefault(id, "智能体");
+        }
+        return "system".equals(actor) ? "系统" : "成员";
+    }
+
     private View renderContextItem(IssueContext.Item item) {
         JSONObject json = item.data;
-        String name = Api.first(json, "actor_name");
-        String actor = Api.first(json, "actor_type");
-        boolean agent = item.run || "agent".equals(actor);
-        if (name.isEmpty() && agent) {
-            String id = item.run ? Api.first(json, "agent_id") : Api.first(json, "actor_id");
-            name = agentNames.getOrDefault(id, "智能体");
-        }
-        if (name.isEmpty()) name = "system".equals(actor) ? "系统" : "成员";
+        boolean agent = item.run || "agent".equals(Api.first(json, "actor_type"));
+        String name = messageAuthor(item);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(14), dp(4), dp(10), dp(8));
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(getColor(R.color.surface));
-        background.setCornerRadius(dp(12));
-        background.setStroke(dp(1), getColor(R.color.line));
-        boolean highlighted = inboxHighlight != null && inboxHighlight.equals(cardKey(item));
-        card.setBackground(highlighted ? shape(R.color.accent_soft, R.color.line, 14) : background);
+        String key = cardKey(item);
+        boolean highlighted = key.equals(inboxHighlight);
+        boolean searchMatch = key.equals(searchTarget);
+        card.setBackground(shape(highlighted ? R.color.accent_soft : R.color.surface,
+                searchMatch ? R.color.accent : R.color.line, 12));
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout attribution = new LinearLayout(this);
@@ -804,6 +932,11 @@ public final class IssueDetailActivity extends BaseActivity {
         attribution.setPadding(0, dp(5), dp(4), dp(5));
         TextView header = label(name, 15, R.color.ink);
         header.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        java.util.regex.Pattern term = searchMatch ? IssueMessageSearch.pattern(searchTerm) : null;
+        if (term != null) {
+            header.setText(IssueMessageSearch.highlight(this, name,
+                    IssueMessageSearch.find(term, name), searchTerm.length()));
+        }
         attribution.addView(header);
         String when = IssueText.date(item.when);
         String detail = agent ? "智能体回复" : "任务评论";
@@ -815,7 +948,17 @@ public final class IssueDetailActivity extends BaseActivity {
         if (!commentId.isEmpty()) contextAction(headerRow, "回复", "回复", () -> commentDialog(commentId));
         if (item.run) contextAction(headerRow, "记录", "查看执行记录", () -> openRun(item.taskId()));
         card.addView(headerRow, new LinearLayout.LayoutParams(-1, -2));
-        if (!item.content.isEmpty()) addMarkdown(card, item.content);
+        if (!item.content.isEmpty()) {
+            TextView content = addMarkdown(card, item.content);
+            if (term != null) {
+                int offset = IssueMessageSearch.find(term, content.getText());
+                if (offset >= 0) {
+                    content.setText(IssueMessageSearch.highlight(this, content.getText(), offset, searchTerm.length()));
+                    searchMatchedBody = content;
+                    searchMatchOffset = offset;
+                }
+            }
+        }
         JSONArray attachments = json.optJSONArray("attachments");
         for (int i = 0; attachments != null && i < attachments.length(); i++) {
             JSONObject attachment = attachments.optJSONObject(i);
@@ -854,11 +997,17 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void jumpLatest() {
         if (!contextVisible()) return;
+        boolean restoreNewestWindow = searchTarget != null;
+        searchTarget = null;
+        searchJumpPending = false;
         pendingInboxAnchor = null;
         openAtLatest = false;
         explicitLatest = true;
         viewportToRestore = null;
-        scheduleViewport();
+        if (restoreNewestWindow) {
+            visibleMessages = CONTEXT_PAGE;
+            renderContext();
+        } else scheduleViewport();
     }
 
     private void cancelPendingJump() {
@@ -866,6 +1015,7 @@ public final class IssueDetailActivity extends BaseActivity {
         openAtLatest = false;
         explicitLatest = false;
         jumpOnRefresh = false;
+        searchJumpPending = false;
         viewportToRestore = null;
     }
 
@@ -889,8 +1039,9 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void scheduleViewport() {
         if (!resumed || !contextVisible() || scheduledViewport == scroll) return;
+        boolean searchReady = searchJumpPending && contextCards.containsKey(searchTarget);
         if ((!openAtLatest && !explicitLatest && viewportToRestore == null)
-                || (timelineComments == null && (!explicitLatest || latestRow == null))) return;
+                || (timelineComments == null && !searchReady && (!explicitLatest || latestRow == null))) return;
         ScrollView expected = scroll;
         scheduledViewport = expected;
         ViewTreeObserver observer = expected.getViewTreeObserver();
@@ -919,10 +1070,21 @@ public final class IssueDetailActivity extends BaseActivity {
         }
         if (viewportToRestore == null) return;
         Viewport previous = viewportToRestore;
-        viewportToRestore = null;
         View card = contextCards.get(previous.key);
-        int destination = card == null ? previous.scrollY
-                : contextRows.getTop() + card.getTop() + Math.min(previous.offset, Math.max(0, card.getHeight() - 1));
+        if (searchJumpPending && card == null && searchTarget != null) return;
+        viewportToRestore = null;
+        int destination = previous.scrollY;
+        if (card != null) {
+            destination = contextRows.getTop() + card.getTop()
+                    + Math.min(previous.offset, Math.max(0, card.getHeight() - 1));
+            Layout textLayout = searchMatchedBody == null ? null : searchMatchedBody.getLayout();
+            if (searchJumpPending && textLayout != null) {
+                int line = textLayout.getLineForOffset(searchMatchOffset);
+                destination += searchMatchedBody.getTop() + searchMatchedBody.getTotalPaddingTop()
+                        + textLayout.getLineTop(Math.max(0, line - 1));
+            }
+        }
+        searchJumpPending = false;
         if (scroll.getScrollY() != destination) scroll.scrollTo(0, destination);
     }
 
@@ -1207,6 +1369,7 @@ public final class IssueDetailActivity extends BaseActivity {
         UUID key = commentKey;
         String content = commentBody;
         String runToSteer = commentRun;
+        int navigationAtSend = searchNavigation;
         mutating = true;
         run(() -> {
             JSONObject data = new JSONObject().put("content", content).put("type", "comment");
@@ -1229,7 +1392,7 @@ public final class IssueDetailActivity extends BaseActivity {
                 sentReceipts.remove(sentReceipts.keySet().iterator().next());
             }
             success.accept(comment);
-            showPublishedComment(comment);
+            showPublishedComment(comment, searchNavigation == navigationAtSend && messageSearch == null);
             if (contextVisible()) contextRows.announceForAccessibility(confirmation);
         }, error -> {
             mutating = false;
@@ -1237,16 +1400,16 @@ public final class IssueDetailActivity extends BaseActivity {
         });
     }
 
-    private void showPublishedComment(JSONObject comment) {
+    private void showPublishedComment(JSONObject comment, boolean jumpToPublished) {
         setResult(RESULT_OK);
         String publishedId = Api.first(comment, "id");
-        jumpOnRefresh = true;
+        jumpOnRefresh = jumpToPublished;
         if (!publishedId.isEmpty()) {
             try {
                 submittedComments.put(publishedId, IssueContext.toTimelineComment(comment, "我"));
                 renderContext();
                 jumpOnRefresh = false;
-                jumpLatest();
+                if (jumpToPublished) jumpLatest();
             } catch (org.json.JSONException malformedComment) {
                 // The authoritative timeline will be loaded below.
             }
