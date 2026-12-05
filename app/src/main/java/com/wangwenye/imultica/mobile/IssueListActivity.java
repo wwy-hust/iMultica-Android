@@ -4,17 +4,24 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 public final class IssueListActivity extends BaseActivity {
     private static final int PAGE_SIZE = 50;
@@ -24,22 +31,30 @@ public final class IssueListActivity extends BaseActivity {
     private String searchDraft = "";
     private String status = "";
     private String statusName = "";
+    private boolean mine;
+    private boolean recentFirst = true;
     private int offset;
     private String project;
     private String projectTitle;
     private EditText search;
+    private int restoreScroll = -1;
 
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
         project = getIntent().getStringExtra("project_id");
         projectTitle = getIntent().getStringExtra("project_title");
+        String initialQuery = getIntent().getStringExtra("initial_query");
+        if (initialQuery != null) query = searchDraft = initialQuery;
         if (state != null) {
             query = state.getString("query", "");
             searchDraft = state.getString("search_draft", query);
             status = state.getString("status", "");
             statusName = state.getString("status_name", "");
+            mine = state.getBoolean("mine");
+            recentFirst = state.getBoolean("recent_first", true);
             offset = state.getInt("offset");
+            restoreScroll = state.getInt("scroll", -1);
         }
         load();
     }
@@ -50,29 +65,38 @@ public final class IssueListActivity extends BaseActivity {
         state.putString("search_draft", search == null ? searchDraft : search.getText().toString());
         state.putString("status", status);
         state.putString("status_name", statusName);
+        state.putBoolean("mine", mine);
+        state.putBoolean("recent_first", recentFirst);
         state.putInt("offset", offset);
+        state.putInt("scroll", restoreScroll >= 0 ? restoreScroll : scroll.getScrollY());
         super.onSaveInstanceState(state);
     }
 
     private void load() {
         if (search != null) searchDraft = search.getText().toString();
         page(project == null ? "任务" : "项目任务");
-        if (isWorkspaceRoot()) workspaceNavigation("tasks");
         if (projectTitle != null && !projectTitle.isEmpty()) heading(projectTitle);
-        primaryButton("新建任务", this::createIssue);
         searchBar();
+        if (isWorkspaceRoot()) workspaceNavigation("tasks");
+        focusPage();
         if (query.isEmpty()) {
             showStatusChips();
         } else {
-            addQuietButton(body, "清除搜索", () -> {
+            LinearLayout searchScope = new LinearLayout(this);
+            searchScope.setGravity(Gravity.CENTER_VERTICAL);
+            searchScope.addView(label("任务搜索 · 按相关度", 13, R.color.muted), new LinearLayout.LayoutParams(0, -2, 1));
+            addQuietButton(searchScope, "清除搜索", () -> {
                 search.setText("");
                 submitSearch();
             });
+            body.addView(searchScope, new LinearLayout.LayoutParams(-1, -2));
         }
         String activeQuery = query;
         String activeStatus = status;
         int activeOffset = offset;
-        run(() -> fetch(activeQuery, activeStatus, activeOffset), this::results, this::failed);
+        boolean assignedToMe = mine;
+        boolean byActivity = recentFirst;
+        run(() -> fetch(activeQuery, activeStatus, activeOffset, assignedToMe, byActivity), this::results, this::failed);
     }
 
     private void createIssue() {
@@ -94,18 +118,32 @@ public final class IssueListActivity extends BaseActivity {
             return false;
         });
         body.removeView(search);
+        search.setMinHeight(dp(48));
+        search.setPadding(dp(10), dp(6), dp(8), dp(6));
+        search.setBackground(shape(R.color.surface, R.color.line, 12));
         controls.addView(search, new LinearLayout.LayoutParams(0, -2, 1));
         addQuietButton(controls, "搜索", this::submitSearch);
-        Button options = addQuietButton(controls, "选项", this::showMore);
-        options.setContentDescription("任务选项");
+        Button create = actionButton("新建任务", true, this::createIssue);
+        create.setPadding(dp(9), dp(8), dp(9), dp(8));
+        boolean stacked = getResources().getConfiguration().fontScale >= 1.35f;
+        if (!stacked) controls.addView(create, new LinearLayout.LayoutParams(-2, -2));
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        if (!stacked) toolbarAction("选项", this::showMore);
         body.addView(controls, new LinearLayout.LayoutParams(-1, -2));
+        if (stacked) {
+            LinearLayout actions = new LinearLayout(this);
+            actions.addView(create, new LinearLayout.LayoutParams(0, -2, 1));
+            addQuietButton(actions, "任务选项", this::showMore);
+            body.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        }
     }
 
     private void submitSearch() {
         query = search.getText().toString().trim();
-        status = "";
-        statusName = "";
         offset = 0;
+        restoreScroll = -1;
+        InputMethodManager keyboard = getSystemService(InputMethodManager.class);
+        if (keyboard != null) keyboard.hideSoftInputFromWindow(search.getWindowToken(), 0);
         load();
     }
 
@@ -117,6 +155,13 @@ public final class IssueListActivity extends BaseActivity {
         statusChip(chips, "", "全部");
         statusChip(chips, "in_progress", "进行中");
         statusChip(chips, "in_review", "待审核");
+        Button mineChip = addQuietButton(chips, "指派给我", () -> {
+            mine = !mine;
+            offset = 0;
+            restoreScroll = -1;
+            load();
+        });
+        markSelected(mineChip, "指派给我", mine);
         if (!status.isEmpty() && !"in_progress".equals(status) && !"in_review".equals(status)) {
             statusChip(chips, status, statusName.isEmpty() ? status : statusName);
         }
@@ -125,7 +170,11 @@ public final class IssueListActivity extends BaseActivity {
 
     private void statusChip(LinearLayout row, String key, String label) {
         Button chip = addQuietButton(row, label, () -> selectStatus(key, label));
-        if (status.equals(key)) {
+        markSelected(chip, label, status.equals(key));
+    }
+
+    private void markSelected(Button chip, String label, boolean selected) {
+        if (selected) {
             chip.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             chip.setBackground(shape(R.color.accent_soft, 0, 14));
             chip.setSelected(true);
@@ -140,8 +189,7 @@ public final class IssueListActivity extends BaseActivity {
     }
 
     private void showMore() {
-        String[] labels = query.isEmpty()
-                ? new String[] {"看板", "其他状态", "刷新"}
+        String[] labels = query.isEmpty() ? new String[] {"看板", "其他状态", "列表排序", "刷新"}
                 : new String[] {"看板", "刷新"};
         new AlertDialog.Builder(this).setTitle("任务选项")
                 .setItems(labels, (dialog, which) -> {
@@ -149,18 +197,34 @@ public final class IssueListActivity extends BaseActivity {
                         startActivityForResult(workspaceScreen(BoardActivity.class)
                                 .putExtra("project_id", project).putExtra("project_title", projectTitle), BOARD_RETURN);
                     } else if ("其他状态".equals(labels[which])) chooseStatus();
-                    else load();
+                    else if ("列表排序".equals(labels[which])) chooseSort();
+                    else reloadAtPosition();
                 })
                 .setNegativeButton("关闭", null).show();
     }
 
-    private JSONObject fetch(String query, String status, int offset) throws Exception {
+    private void chooseSort() {
+        new AlertDialog.Builder(this).setTitle("任务列表排序")
+                .setSingleChoiceItems(new String[]{"最近活动优先", "看板顺序"}, recentFirst ? 0 : 1, (dialog, which) -> {
+                    recentFirst = which == 0;
+                    offset = 0;
+                    restoreScroll = -1;
+                    dialog.dismiss();
+                    load();
+                }).setNegativeButton("关闭", null).show();
+    }
+
+    private JSONObject fetch(String query, String status, int offset, boolean mine, boolean recent) throws Exception {
         Object result;
         if (!query.isEmpty()) {
             result = api.get("/api/issues/search", "q", query, "project_id", project,
                     "include_closed", "true", "limit", String.valueOf(PAGE_SIZE), "offset", String.valueOf(offset));
         } else {
+            String member = mine ? Api.first(Api.object(api.get("/api/me")), "id") : null;
+            if (mine && member.isEmpty()) throw new IllegalStateException("暂时无法识别当前账号");
             result = api.get("/api/issues", "project_id", project, "status", status.isEmpty() ? null : status,
+                    "assignee_id", member, "assignee_types", mine ? "member" : null,
+                    "sort", recent ? "last_activity" : null,
                     "include_closed", "true", "limit", String.valueOf(PAGE_SIZE), "offset", String.valueOf(offset));
         }
         JSONObject page = Api.object(result);
@@ -173,9 +237,11 @@ public final class IssueListActivity extends BaseActivity {
         if (issues.length() == 0) {
             if (offset > 0) text("已到列表末尾。");
             else if (!query.isEmpty()) text("没有找到匹配的任务。");
+            else if (mine) text(status.isEmpty() ? "暂无直接指派给你的任务。" : "此状态下暂无直接指派给你的任务。");
             else if (!status.isEmpty()) text("此状态暂无任务。");
             else text("这里还没有任务。");
         }
+        Map<JSONObject, TextView> pendingOwners = new LinkedHashMap<>();
         for (int index = 0; index < issues.length(); index++) {
             JSONObject issue = issues.optJSONObject(index);
             String id = Api.first(issue, "id");
@@ -186,12 +252,58 @@ public final class IssueListActivity extends BaseActivity {
             row(Api.first(issue, "title"), subtitle,
                     () -> startActivityForResult(workspaceScreen(IssueDetailActivity.class)
                             .putExtra("issue_id", id), CHANGED));
+            LinearLayout taskRow = (LinearLayout) body.getChildAt(body.getChildCount() - 1);
+            TextView metadata = label(issueMetadata(issue, ""), 13, R.color.muted);
+            metadata.setPadding(0, dp(3), 0, 0);
+            taskRow.addView(metadata);
+            if ("agent".equals(Api.first(issue, "assignee_type"))
+                    && !Api.first(issue, "assignee_id").isEmpty()) pendingOwners.put(issue, metadata);
         }
+        if (!pendingOwners.isEmpty()) resolveAgentNames(pendingOwners);
         if (offset > 0) addQuietButton(body, "上一页", () -> changePage(-PAGE_SIZE));
         int total = result.optInt("total", -1);
         if (total < 0 ? issues.length() == PAGE_SIZE : offset + issues.length() < total) {
             addQuietButton(body, "下一页", () -> changePage(PAGE_SIZE));
         }
+        if (restoreScroll >= 0) {
+            int position = restoreScroll;
+            restoreScroll = -1;
+            ScrollView current = scroll;
+            current.post(() -> { if (current == scroll) current.scrollTo(0, position); });
+        }
+    }
+
+    private String issueMetadata(JSONObject issue, String agentName) {
+        ArrayList<String> parts = new ArrayList<>();
+        switch (Api.first(issue, "assignee_type")) {
+            case "agent": parts.add(agentName.isEmpty() ? "已指派智能体" : agentName); break;
+            case "member": parts.add(query.isEmpty() && mine ? "指派给我" : "已指派成员"); break;
+            case "squad": parts.add("已指派小队"); break;
+            default: if (Api.first(issue, "assignee_id").isEmpty()) parts.add("未指派"); break;
+        }
+        String activity = Api.first(issue, "last_activity_at");
+        if (!activity.isEmpty()) parts.add("活动 " + IssueText.date(activity));
+        String due = Api.first(issue, "due_date");
+        if (!due.isEmpty()) parts.add("截止 " + due);
+        int dependencies = issue.optInt("blocked_count");
+        if (dependencies > 0) parts.add("等待 " + dependencies + " 项依赖");
+        return String.join(" · ", parts);
+    }
+
+    private void resolveAgentNames(Map<JSONObject, TextView> rows) {
+        run(() -> Api.array(api.get("/api/agents", "include_archived", "true"), "agents"), agents -> {
+            Map<String, String> names = new HashMap<>();
+            for (int index = 0; index < agents.length(); index++) {
+                JSONObject agent = agents.optJSONObject(index);
+                String id = Api.first(agent, "id");
+                String name = Api.first(agent, "name");
+                if (!id.isEmpty() && !name.isEmpty()) names.put(id, name);
+            }
+            rows.forEach((issue, target) -> target.setText(issueMetadata(issue,
+                    names.getOrDefault(Api.first(issue, "assignee_id"), ""))));
+        }, failure -> {
+            // Keep the confirmed assignee type if the workspace directory is unavailable.
+        });
     }
 
     private void failed(Throwable failure) {
@@ -204,6 +316,12 @@ public final class IssueListActivity extends BaseActivity {
 
     private void changePage(int delta) {
         offset = Math.max(0, offset + delta);
+        restoreScroll = -1;
+        load();
+    }
+
+    private void reloadAtPosition() {
+        restoreScroll = scroll.getScrollY();
         load();
     }
 
@@ -230,12 +348,13 @@ public final class IssueListActivity extends BaseActivity {
         status = key;
         statusName = key.isEmpty() ? "" : label;
         offset = 0;
+        restoreScroll = -1;
         load();
     }
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == BOARD_RETURN || request == CHANGED && result == RESULT_OK) load();
+        if (request == BOARD_RETURN || request == CHANGED && result == RESULT_OK) reloadAtPosition();
     }
 }

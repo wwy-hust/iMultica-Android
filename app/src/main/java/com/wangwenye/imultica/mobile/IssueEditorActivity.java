@@ -36,6 +36,10 @@ public final class IssueEditorActivity extends BaseActivity {
     private Button agentButton;
     private Button submitButton;
     private TextView assignmentNote;
+    private LinearLayout creationRecovery;
+    private boolean creationUncertain;
+    private String submittedTitle = "";
+    private String recoveryTitle = "";
     private boolean loadingAgents;
     private FutureTask<Object> submission;
     private String titleBase = "";
@@ -48,6 +52,7 @@ public final class IssueEditorActivity extends BaseActivity {
         issue = getIntent().getStringExtra("issue_id");
         project = getIntent().getStringExtra("project_id");
         projectTitle = getIntent().getStringExtra("project_title");
+        Object retained = getLastNonConfigurationInstance();
         page(issue == null ? "新建任务" : "编辑任务");
         if (state != null && state.containsKey("title")) {
             titleBase = state.getString("title_base", "");
@@ -56,6 +61,13 @@ public final class IssueEditorActivity extends BaseActivity {
             agentId = state.getString("agent_id", "");
             agentName = state.getString("agent_name", "");
             runtimeState = state.getString("runtime_state", "");
+            creationUncertain = state.getBoolean("creation_uncertain");
+            submittedTitle = state.getString("submitted_title", "");
+            recoveryTitle = state.getString("recovery_title", "");
+            if (issue == null && state.getBoolean("create_submitting") && !(retained instanceof FutureTask<?>)) {
+                creationUncertain = true;
+                if (recoveryTitle.isEmpty()) recoveryTitle = submittedTitle;
+            }
             form(state.getString("title", ""), state.getString("description", ""));
         } else if (issue == null) {
             form("", "");
@@ -69,7 +81,6 @@ public final class IssueEditorActivity extends BaseActivity {
                 form(titleBase, descriptionBase);
             });
         }
-        Object retained = getLastNonConfigurationInstance();
         if (retained instanceof FutureTask<?>) {
             @SuppressWarnings("unchecked")
             FutureTask<Object> pending = (FutureTask<Object>) retained;
@@ -88,6 +99,10 @@ public final class IssueEditorActivity extends BaseActivity {
             state.putString("agent_id", agentId);
             state.putString("agent_name", agentName);
             state.putString("runtime_state", runtimeState);
+            state.putBoolean("creation_uncertain", creationUncertain);
+            state.putBoolean("create_submitting", issue == null && submission != null);
+            state.putString("submitted_title", submittedTitle);
+            state.putString("recovery_title", recoveryTitle);
         }
         super.onSaveInstanceState(state);
     }
@@ -115,6 +130,14 @@ public final class IssueEditorActivity extends BaseActivity {
             assignmentNote.setPadding(dp(2), dp(2), dp(2), dp(8));
             body.addView(assignmentNote);
             updateAssignment();
+            creationRecovery = new LinearLayout(this);
+            creationRecovery.setOrientation(LinearLayout.VERTICAL);
+            TextView pending = label("创建结果待确认，已保留你填写的内容。", 14, R.color.ink);
+            pending.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            creationRecovery.addView(pending, new LinearLayout.LayoutParams(-1, -2));
+            creationRecovery.addView(quietButton("核对同名任务", this::checkCreatedIssue), new LinearLayout.LayoutParams(-2, -2));
+            body.addView(creationRecovery, new LinearLayout.LayoutParams(-1, -2));
+            creationRecovery.setVisibility(creationUncertain ? View.VISIBLE : View.GONE);
         }
         primaryButton(submitLabel(), this::save);
         View primary = body.getChildAt(body.getChildCount() - 1);
@@ -123,6 +146,7 @@ public final class IssueEditorActivity extends BaseActivity {
 
     private String submitLabel() {
         if (issue != null) return "保存修改";
+        if (creationUncertain) return "再次提交";
         return agentId.isEmpty() ? "创建任务" : "创建并指派";
     }
 
@@ -280,6 +304,23 @@ public final class IssueEditorActivity extends BaseActivity {
 
     private void save() {
         if (submission != null) return;
+        if (creationUncertain) {
+            new AlertDialog.Builder(this).setTitle("再次提交任务？")
+                    .setMessage("上一次请求可能已经创建了任务。可以先核对原来的标题，搜索结果也可能有短暂延迟。")
+                    .setNegativeButton("取消", null).setNeutralButton("去核对", (dialog, which) -> checkCreatedIssue())
+                    .setPositiveButton("再次提交", (dialog, which) -> submit()).show();
+            return;
+        }
+        submit();
+    }
+
+    private void checkCreatedIssue() {
+        startActivity(workspaceScreen(IssueListActivity.class).putExtra("project_id", project)
+                .putExtra("project_title", projectTitle).putExtra("initial_query", recoveryTitle));
+    }
+
+    private void submit() {
+        if (submission != null) return;
         String titleValue = title.getText().toString().trim();
         String detail = description.getText().toString();
         if (titleValue.isEmpty()) {
@@ -307,6 +348,7 @@ public final class IssueEditorActivity extends BaseActivity {
                 values.put("workspace_id", workspaceId());
                 if (project != null && !project.isEmpty()) values.put("project_id", project);
                 if (!agentId.isEmpty()) values.put("assignee_type", "agent").put("assignee_id", agentId);
+                submittedTitle = titleValue;
                 method = "POST";
                 path = "/api/issues";
             }
@@ -331,23 +373,49 @@ public final class IssueEditorActivity extends BaseActivity {
             }
         }, value -> {
             submission = null;
-            setResult(RESULT_OK);
             if (issue == null) {
-                String id = Api.first(Api.object(value), "id");
-                if (!id.isEmpty()) startActivity(workspaceScreen(IssueDetailActivity.class).putExtra("issue_id", id));
+                JSONObject created = Api.object(value);
+                String id = Api.first(created, "id");
+                if (id.isEmpty()) {
+                    showCreationUncertain();
+                    return;
+                }
+                String identifier = Api.first(created, "identifier");
+                String confirmation = identifier.isEmpty() ? "任务已创建" : "已创建 " + identifier;
+                Toast.makeText(this, confirmation, Toast.LENGTH_SHORT).show();
+                startActivity(workspaceScreen(IssueDetailActivity.class).putExtra("issue_id", id));
             }
+            setResult(RESULT_OK);
             finish();
         }, failure -> {
             submission = null;
+            if (issue == null && mayHaveCreated(failure)) {
+                showCreationUncertain();
+                return;
+            }
             setSaving(false);
             error(failure);
         });
+    }
+
+    private void showCreationUncertain() {
+        creationUncertain = true;
+        if (recoveryTitle.isEmpty()) recoveryTitle = submittedTitle;
+        creationRecovery.setVisibility(View.VISIBLE);
+        setSaving(false);
+    }
+
+    private static boolean mayHaveCreated(Throwable failure) {
+        if (!(failure instanceof Api.HttpError)) return true;
+        int status = ((Api.HttpError) failure).status;
+        return status == 408 || status >= 500;
     }
 
     private void setSaving(boolean saving) {
         if (title != null) title.setEnabled(!saving);
         if (description != null) description.setEnabled(!saving);
         if (agentButton != null) agentButton.setEnabled(!saving && !loadingAgents);
+        if (creationRecovery != null) creationRecovery.setVisibility(creationUncertain && !saving ? View.VISIBLE : View.GONE);
         if (submitButton != null) {
             submitButton.setEnabled(!saving);
             submitButton.setText(saving ? "正在保存…" : submitLabel());
