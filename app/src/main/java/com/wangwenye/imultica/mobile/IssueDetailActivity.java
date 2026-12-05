@@ -38,6 +38,7 @@ import java.util.function.Consumer;
 import java.time.LocalDate;
 
 public final class IssueDetailActivity extends BaseActivity {
+    static final String INBOX_ANCHOR = "inbox_anchor";
     private static final int EDIT = 62;
     private static final int SAVE_FILE = 63;
     private static final int PICK_FILE = 64;
@@ -62,6 +63,9 @@ public final class IssueDetailActivity extends BaseActivity {
     private LinearLayout contextRows;
     private View latestRow;
     private View latestConversation;
+    private String pendingInboxAnchor;
+    private String inboxHighlight;
+    private boolean inboxTargetUnavailable;
     private boolean openAtLatest = true;
     private boolean explicitLatest;
     private Viewport viewportToRestore;
@@ -96,7 +100,11 @@ public final class IssueDetailActivity extends BaseActivity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         id = getIntent().getStringExtra("issue_id");
+        pendingInboxAnchor = state == null ? getIntent().getStringExtra(INBOX_ANCHOR)
+                : state.getString(INBOX_ANCHOR);
         if (state != null) {
+            inboxHighlight = state.getString("inbox_highlight");
+            inboxTargetUnavailable = state.getBoolean("inbox_target_unavailable");
             downloadId = state.getString("download_id");
             draft = state.getString("draft", "");
             taskDraft = state.getString("task_draft", "");
@@ -126,6 +134,9 @@ public final class IssueDetailActivity extends BaseActivity {
 
     @Override
     protected void onSaveInstanceState(Bundle state) {
+        state.putString(INBOX_ANCHOR, pendingInboxAnchor);
+        state.putString("inbox_highlight", inboxHighlight);
+        state.putBoolean("inbox_target_unavailable", inboxTargetUnavailable);
         state.putString("download_id", downloadId);
         state.putString("draft", composing == null ? draft : composing.getText().toString());
         state.putString("task_draft", taskInput == null ? taskDraft : taskInput.getText().toString());
@@ -524,6 +535,10 @@ public final class IssueDetailActivity extends BaseActivity {
         contextCards.clear();
         contextRows.removeAllViews();
         List<IssueContext.Item> items = IssueContext.combine(visibleComments(), timelineRuns);
+        resolveInboxAnchor(items);
+        if (inboxTargetUnavailable) {
+            contextRows.addView(label("关联消息不可用，已打开任务。", 14, R.color.muted));
+        }
         if (commentsUnavailable || runsUnavailable) {
             String message = commentsUnavailable && runsUnavailable ? "上下文暂时无法更新"
                     : commentsUnavailable ? "评论暂时无法更新" : "执行进度暂时无法更新";
@@ -575,6 +590,30 @@ public final class IssueDetailActivity extends BaseActivity {
         scheduleViewport();
     }
 
+    private void resolveInboxAnchor(List<IssueContext.Item> items) {
+        if (pendingInboxAnchor == null || timelineComments == null || commentsUnavailable) return;
+        boolean runAnchor = pendingInboxAnchor.startsWith("run/");
+        String fallback = null;
+        String match = null;
+        for (IssueContext.Item item : items) {
+            String key = cardKey(item);
+            if (pendingInboxAnchor.equals(key)) {
+                match = key;
+                break;
+            }
+            if (runAnchor && !item.run && !key.isEmpty()
+                    && pendingInboxAnchor.equals("run/" + item.taskId())) fallback = key;
+        }
+        if (match == null) match = fallback;
+        if (match == null && runAnchor && (timelineRuns == null || runsUnavailable)) return;
+        pendingInboxAnchor = null;
+        openAtLatest = false;
+        explicitLatest = false;
+        inboxHighlight = match;
+        inboxTargetUnavailable = match == null;
+        viewportToRestore = new Viewport(match == null ? "" : match, 0, 0);
+    }
+
     private static boolean isConversation(IssueContext.Item item) {
         return item.run ? !IssueContext.isActive(Api.first(item.data, "status"))
                 : !"system".equals(Api.first(item.data, "actor_type"));
@@ -619,13 +658,15 @@ public final class IssueDetailActivity extends BaseActivity {
         background.setColor(getColor(R.color.surface));
         background.setCornerRadius(dp(12));
         background.setStroke(dp(1), getColor(R.color.line));
-        card.setBackground(active ? shape(R.color.accent_soft, R.color.line, 14) : background);
+        boolean highlighted = inboxHighlight != null && inboxHighlight.equals(cardKey(item));
+        card.setBackground(active || highlighted ? shape(R.color.accent_soft, R.color.line, 14) : background);
         TextView header = label(name, 15, R.color.ink);
         header.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         card.addView(header);
         String when = IssueText.date(item.when);
         String detail = active ? activeLabel(status) : agent ? "智能体回复" : "任务评论";
         if (!item.run && !Api.first(json, "parent_id").isEmpty()) detail += " · 线程回复";
+        if (highlighted) detail += " · 关联通知";
         card.addView(label(detail + (when.isEmpty() ? "" : "  ·  " + when), 13, R.color.muted));
         String message = active && item.taskId().equals(progressTask) ? progress : item.content;
         if (!message.isEmpty()) addMarkdown(card, message);
@@ -674,6 +715,7 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void jumpLatest() {
         if (!contextVisible()) return;
+        pendingInboxAnchor = null;
         openAtLatest = false;
         explicitLatest = true;
         viewportToRestore = null;
@@ -681,6 +723,7 @@ public final class IssueDetailActivity extends BaseActivity {
     }
 
     private void cancelPendingJump() {
+        pendingInboxAnchor = null;
         openAtLatest = false;
         explicitLatest = false;
         jumpOnRefresh = false;

@@ -320,7 +320,7 @@ abstract class BaseActivity extends Activity {
         return control;
     }
 
-    private void refreshInboxBadge() {
+    protected void refreshInboxBadge() {
         Button tab = inboxTab;
         if (!resumed || tab == null || workspaceId().isEmpty()) return;
         int request = ++unreadRequest;
