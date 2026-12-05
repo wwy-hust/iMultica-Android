@@ -15,6 +15,7 @@ import android.text.InputType;
 import android.text.Layout;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -30,6 +31,9 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,28 +58,25 @@ public final class IssueDetailActivity extends BaseActivity {
     private boolean mutating;
     private String draft = "";
     private JSONObject cached;
-    private UUID commentKey;
-    private String commentBody;
-    private String commentParent;
-    private String commentText;
-    private String commentAgent;
-    private String commentRun;
+    private final Map<String, CommentAttempt> commentAttempts = new LinkedHashMap<>();
     private final Handler contextHandler = new Handler(Looper.getMainLooper());
     private final Runnable refreshTick = this::refreshContext;
     private final Map<String, String> agentNames = new HashMap<>();
     private final Map<String, JSONObject> submittedComments = new LinkedHashMap<>();
     private final Map<String, String> sentReceipts = new LinkedHashMap<>();
     private final Map<String, View> contextCards = new LinkedHashMap<>();
+    private final Map<String, IssueContext.Item> replySources = new HashMap<>();
+    private final Map<String, String> replyExcerpts = new HashMap<>();
     private List<IssueContext.Item> contextItems = Collections.emptyList();
     private IssueMessageSearch messageSearch;
     private boolean restoreMessageSearch;
     private String lastSearchQuery = "";
     private Bundle lastSearchPosition;
-    private String searchTarget;
-    private String searchTerm = "";
-    private int searchNavigation;
-    private int newerSearchMessages = CONTEXT_PAGE / 2;
-    private boolean searchJumpPending;
+    private String messageTarget;
+    private String targetTerm = "";
+    private int messageNavigation;
+    private int newerContextMessages = CONTEXT_PAGE / 2;
+    private boolean messageJumpPending;
     private TextView searchMatchedBody;
     private int searchMatchOffset;
     private LinearLayout contextRows;
@@ -109,6 +110,9 @@ public final class IssueDetailActivity extends BaseActivity {
     private Button recipientButton;
     private Button latestButton;
     private Button sendButton;
+    private LinearLayout draftQuote;
+    private Button draftQuoteSource;
+    private Button removeQuote;
     private View composerHost;
     private boolean compactComposer;
     private final View.OnLayoutChangeListener composerExtent = (view, left, top, right, bottom,
@@ -120,6 +124,7 @@ public final class IssueDetailActivity extends BaseActivity {
     private Button executionDetails;
     private String displayedSteerRun = "";
     private String taskDraft = "";
+    private String quotedCommentId;
     private String selectedRecipient;
     private String selectedRecipientName = "";
     private String receipt = "";
@@ -138,6 +143,7 @@ public final class IssueDetailActivity extends BaseActivity {
             downloadId = state.getString("download_id");
             draft = state.getString("draft", "");
             taskDraft = state.getString("task_draft", "");
+            quotedCommentId = state.getString("quoted_comment_id");
             selectedRecipient = state.getString("selected_recipient");
             selectedRecipientName = state.getString("selected_recipient_name", "");
             receipt = state.getString("task_receipt", "");
@@ -156,23 +162,15 @@ public final class IssueDetailActivity extends BaseActivity {
             restoreMessageSearch = state.getBoolean("message_search_open");
             lastSearchQuery = state.getString("message_search_query", "");
             lastSearchPosition = state.getBundle("message_search_position");
-            searchTarget = state.getString("message_search_target");
-            searchTerm = state.getString("message_search_term", "");
-            newerSearchMessages = state.getInt("message_search_newer", CONTEXT_PAGE / 2);
-            searchJumpPending = state.getBoolean("message_search_pending");
+            messageTarget = state.getString("message_search_target");
+            targetTerm = state.getString("message_search_term", "");
+            newerContextMessages = state.getInt("message_search_newer", CONTEXT_PAGE / 2);
+            messageJumpPending = state.getBoolean("message_search_pending");
             String anchor = state.getString("context_anchor");
             if (anchor != null) {
                 viewportToRestore = new Viewport(anchor, state.getInt("context_offset"), state.getInt("context_scroll"));
             }
-            String requestKey = state.getString("comment_key");
-            if (requestKey != null) {
-                commentKey = UUID.fromString(requestKey);
-                commentBody = state.getString("comment_body");
-                commentParent = state.getString("comment_parent");
-                commentText = state.getString("comment_text");
-                commentAgent = state.getString("comment_agent");
-                commentRun = state.getString("comment_run", "");
-            }
+            restoreCommentAttempts(state);
         }
         show();
     }
@@ -185,6 +183,7 @@ public final class IssueDetailActivity extends BaseActivity {
         state.putString("download_id", downloadId);
         state.putString("draft", composing == null ? draft : composing.getText().toString());
         state.putString("task_draft", taskInput == null ? taskDraft : taskInput.getText().toString());
+        state.putString("quoted_comment_id", quotedCommentId);
         state.putString("selected_recipient", selectedRecipient);
         state.putString("selected_recipient_name", selectedRecipientName);
         state.putString("task_receipt", sendingTaskComment ? "发送结果待确认，可重试" : receipt);
@@ -204,10 +203,10 @@ public final class IssueDetailActivity extends BaseActivity {
         state.putString("message_search_query", messageSearch == null ? lastSearchQuery : messageSearch.query());
         state.putBundle("message_search_position",
                 messageSearch == null ? lastSearchPosition : messageSearch.savePosition());
-        state.putString("message_search_target", searchTarget);
-        state.putString("message_search_term", searchTerm);
-        state.putInt("message_search_newer", newerSearchMessages);
-        state.putBoolean("message_search_pending", searchJumpPending);
+        state.putString("message_search_target", messageTarget);
+        state.putString("message_search_term", targetTerm);
+        state.putInt("message_search_newer", newerContextMessages);
+        state.putBoolean("message_search_pending", messageJumpPending);
         Viewport viewport = viewportToRestore;
         if (viewport == null && !openAtLatest && !explicitLatest && contextVisible()) viewport = captureViewport();
         if (viewport != null) {
@@ -215,15 +214,36 @@ public final class IssueDetailActivity extends BaseActivity {
             state.putInt("context_offset", viewport.offset);
             state.putInt("context_scroll", viewport.scrollY);
         }
-        if (commentKey != null) {
-            state.putString("comment_key", commentKey.toString());
-            state.putString("comment_body", commentBody);
-            state.putString("comment_parent", commentParent);
-            state.putString("comment_text", commentText);
-            state.putString("comment_agent", commentAgent);
-            state.putString("comment_run", commentRun);
+        if (!commentAttempts.isEmpty()) {
+            Bundle attempts = new Bundle();
+            for (Map.Entry<String, CommentAttempt> attempt : commentAttempts.entrySet()) {
+                attempts.putBundle(attempt.getKey(), attempt.getValue().save());
+            }
+            state.putBundle("comment_attempts", attempts);
         }
         super.onSaveInstanceState(state);
+    }
+
+    private void restoreCommentAttempts(Bundle state) {
+        Bundle saved = state.getBundle("comment_attempts");
+        if (saved != null) {
+            for (String scope : saved.keySet()) {
+                Bundle attempt = saved.getBundle(scope);
+                if (attempt != null) commentAttempts.put(scope, new CommentAttempt(
+                        UUID.fromString(attempt.getString("id")), attempt.getString("prefix", ""),
+                        attempt.getString("steer", "")));
+            }
+            return;
+        }
+        String id = state.getString("comment_key");
+        String text = state.getString("comment_text");
+        String body = state.getString("comment_body");
+        String agent = state.getString("comment_agent");
+        if (id != null && text != null && body != null && agent != null && body.endsWith(text)) {
+            String scope = commentScope(state.getString("comment_parent"), agent, text);
+            commentAttempts.put(scope, new CommentAttempt(UUID.fromString(id),
+                    body.substring(0, body.length() - text.length()), state.getString("comment_run", "")));
+        }
     }
 
     @Override
@@ -376,6 +396,7 @@ public final class IssueDetailActivity extends BaseActivity {
         latestButton = quietButton("最新消息", this::jumpLatest);
         controls.addView(latestButton);
         footer.addView(controls, new LinearLayout.LayoutParams(-1, -2));
+        buildDraftQuote(footer);
 
         sendReceipt = label("", 13, R.color.muted);
         sendReceipt.setPadding(dp(8), 0, dp(8), dp(5));
@@ -420,8 +441,71 @@ public final class IssueDetailActivity extends BaseActivity {
         compactComposer = compact;
         recipientButton.setMaxLines(compact ? 1 : 2);
         taskInput.setMaxLines(compact ? 2 : 4);
+        draftQuoteSource.setMaxLines(compact ? 1 : 2);
+        updateDraftQuote();
         latestButton.setVisibility(compact ? View.GONE : View.VISIBLE);
         updateExecutionSummary();
+    }
+
+    private void buildDraftQuote(LinearLayout footer) {
+        draftQuote = new LinearLayout(this);
+        draftQuote.setGravity(Gravity.CENTER_VERTICAL);
+        draftQuote.setBackground(shape(R.color.accent_soft, R.color.line, 12));
+        draftQuote.setVisibility(View.GONE);
+        draftQuoteSource = quoteButton("", () -> openQuoteSource(quotedCommentId));
+        draftQuote.addView(draftQuoteSource, new LinearLayout.LayoutParams(0, -2, 1));
+        removeQuote = quietButton("×", () -> setQuotedComment(null));
+        removeQuote.setTextSize(22);
+        removeQuote.setPadding(0, 0, 0, 0);
+        removeQuote.setContentDescription("移除引用");
+        draftQuote.addView(removeQuote, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(4);
+        footer.addView(draftQuote, params);
+    }
+
+    private Button quoteButton(String text, Runnable action) {
+        Button button = quietButton(text, action);
+        button.setTextColor(getColor(R.color.ink));
+        button.setTextSize(13);
+        button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        button.setMaxLines(2);
+        button.setEllipsize(TextUtils.TruncateAt.END);
+        return button;
+    }
+
+    private void setQuotedComment(String commentId) {
+        if (sendingTaskComment || Objects.equals(quotedCommentId, commentId)) return;
+        quotedCommentId = commentId;
+        receipt = "";
+        if (taskInput != null) taskInput.setError(null);
+        updateTaskComposer();
+    }
+
+    private void replyInComposer(String commentId) {
+        if (mutating || taskInput == null || !replySources.containsKey(commentId)) return;
+        setQuotedComment(commentId);
+        if (!taskInput.hasFocus() && taskInput.requestFocus()) taskInput.setSelection(taskInput.length());
+        InputMethodManager keyboard = getSystemService(InputMethodManager.class);
+        if (keyboard != null) keyboard.showSoftInput(taskInput, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    private void openQuoteSource(String commentId) {
+        if (replySources.containsKey(commentId)) revealContextMessage("comment/" + commentId, "");
+    }
+
+    private void updateDraftQuote() {
+        draftQuote.setVisibility(quotedCommentId == null ? View.GONE : View.VISIBLE);
+        if (quotedCommentId == null) return;
+        boolean available = replySources.containsKey(quotedCommentId);
+        String full = available ? replyPreview(quotedCommentId)
+                : commentsUnavailable ? "暂时无法确认原消息"
+                : timelineComments == null ? "正在载入原消息…" : "引用的消息暂不可用";
+        String text = available && compactComposer ? "引用 · " + replyExcerpt(quotedCommentId) : full;
+        if (!TextUtils.equals(draftQuoteSource.getText(), text)) draftQuoteSource.setText(text);
+        draftQuoteSource.setContentDescription(available ? "查看引用原文，" + full : text);
+        draftQuoteSource.setEnabled(available);
+        removeQuote.setEnabled(!sendingTaskComment);
     }
 
     private void buildExecutionSummary(LinearLayout footer) {
@@ -494,6 +578,9 @@ public final class IssueDetailActivity extends BaseActivity {
         latestButton = null;
         sendButton = null;
         sendReceipt = null;
+        draftQuote = null;
+        draftQuoteSource = null;
+        removeQuote = null;
         executionSummary = null;
         executionState = null;
         executionProgress = null;
@@ -518,22 +605,22 @@ public final class IssueDetailActivity extends BaseActivity {
         if (taskInput == null) return;
         String agent = recipient();
         String scope = agent.isEmpty() ? "按任务规则发表评论" : "发给 " + recipientName(agent);
-        displayedSteerRun = "";
-        if (!agent.isEmpty()) {
-            boolean retry = commentKey != null && commentParent == null && agent.equals(commentAgent)
-                    && taskInput.getText().toString().trim().equals(commentText);
-            displayedSteerRun = retry ? (commentRun == null ? "" : commentRun) : supplementaryRunFor(agent);
-            if (retry) scope += " · 重试原请求";
-            else if (!displayedSteerRun.isEmpty()) scope += " · 优先追加到当前执行";
-        }
+        CommentAttempt retry = commentAttempts.isEmpty() ? null : commentAttempts.get(
+                commentScope(quotedCommentId, agent, taskInput.getText().toString().trim()));
+        displayedSteerRun = quotedCommentId == null && !agent.isEmpty()
+                ? (retry != null ? retry.steer : supplementaryRunFor(agent)) : "";
+        if (retry != null && !sendingTaskComment) scope += " · 重试原请求";
+        else if (!displayedSteerRun.isEmpty()) scope += " · 优先追加到当前执行";
         if (!TextUtils.equals(recipientButton.getText(), scope)) {
             recipientButton.setText(scope);
             recipientButton.setContentDescription(scope + "，更改发送对象");
         }
         recipientButton.setEnabled(!sendingTaskComment && !choosingRecipient);
+        updateDraftQuote();
         taskInput.setHint(agent.isEmpty() ? "输入任务评论" : "写下想让智能体继续做的事");
         taskInput.setEnabled(!sendingTaskComment);
-        sendButton.setEnabled(!sendingTaskComment && !choosingRecipient);
+        sendButton.setEnabled(!sendingTaskComment && !choosingRecipient
+                && (quotedCommentId == null || replySources.containsKey(quotedCommentId)));
         sendButton.setText(sendingTaskComment ? "发送中…" : "发送");
         if (!TextUtils.equals(sendReceipt.getText(), receipt)) sendReceipt.setText(receipt);
         sendReceipt.setVisibility(receipt.isEmpty() ? View.GONE : View.VISIBLE);
@@ -722,6 +809,13 @@ public final class IssueDetailActivity extends BaseActivity {
         contextRows.removeAllViews();
         List<IssueContext.Item> items = IssueContext.combine(visibleComments(), timelineRuns);
         contextItems = items;
+        replySources.clear();
+        replyExcerpts.clear();
+        for (IssueContext.Item item : items) {
+            String commentId = item.run ? "" : Api.first(item.data, "id");
+            if (!commentId.isEmpty()) replySources.put(commentId, item);
+        }
+        updateTaskComposer();
         updateMessageSearch();
         resolveInboxAnchor(items);
         if (inboxTargetUnavailable) {
@@ -738,8 +832,8 @@ public final class IssueDetailActivity extends BaseActivity {
             String message = timelineComments == null ? "正在载入上下文…" : "还没有评论或智能体回复。";
             contextRows.addView(label(message, 14, R.color.muted));
         }
-        int searchIndex = findSearchTarget(items);
-        int end = searchIndex < 0 ? items.size() : Math.min(items.size(), searchIndex + 1 + newerSearchMessages);
+        int targetIndex = findMessageTarget(items);
+        int end = targetIndex < 0 ? items.size() : Math.min(items.size(), targetIndex + 1 + newerContextMessages);
         int first = Math.max(0, end - visibleMessages);
         for (int i = end - 1; i >= 0; i--) {
             if (isConversation(items.get(i))) {
@@ -779,7 +873,7 @@ public final class IssueDetailActivity extends BaseActivity {
                 cancelPendingJump();
                 viewportToRestore = captureViewport();
                 int added = Math.min(CONTEXT_PAGE, items.size() - end);
-                newerSearchMessages += added;
+                newerContextMessages += added;
                 visibleMessages += added;
                 renderContext();
             });
@@ -790,7 +884,7 @@ public final class IssueDetailActivity extends BaseActivity {
     private void showMessageSearch() {
         if (!contextVisible() || messageSearch != null) return;
         IssueMessageSearch search = new IssueMessageSearch(this, lastSearchQuery, lastSearchPosition,
-                this::revealSearchMessage);
+                this::revealContextMessage);
         messageSearch = search;
         search.setOnDismissListener(dialog -> {
             lastSearchQuery = search.query();
@@ -813,45 +907,45 @@ public final class IssueDetailActivity extends BaseActivity {
                 commentsUnavailable || runsUnavailable);
     }
 
-    private void revealSearchMessage(String key, String term) {
+    private void revealContextMessage(String key, String term) {
         cancelPendingJump();
-        searchNavigation++;
-        searchTarget = key;
-        searchTerm = term;
-        newerSearchMessages = CONTEXT_PAGE / 2;
+        messageNavigation++;
+        messageTarget = key;
+        targetTerm = term;
+        newerContextMessages = CONTEXT_PAGE / 2;
         visibleMessages = CONTEXT_PAGE;
-        searchJumpPending = true;
+        messageJumpPending = true;
         viewportToRestore = new Viewport(key, 0, scroll.getScrollY());
         renderContext();
     }
 
-    private int findSearchTarget(List<IssueContext.Item> items) {
-        if (searchTarget == null) return -1;
+    private int findMessageTarget(List<IssueContext.Item> items) {
+        if (messageTarget == null) return -1;
         for (int i = 0; i < items.size(); i++) {
-            if (searchTarget.equals(cardKey(items.get(i)))) return i;
+            if (messageTarget.equals(cardKey(items.get(i)))) return i;
         }
         if (timelineComments == null || commentsUnavailable) return -1;
-        if (searchTarget.startsWith("run/")) {
-            java.util.regex.Pattern term = IssueMessageSearch.pattern(searchTerm);
+        if (messageTarget.startsWith("run/")) {
+            java.util.regex.Pattern term = IssueMessageSearch.pattern(targetTerm);
             for (int i = 0; i < items.size(); i++) {
                 IssueContext.Item item = items.get(i);
                 if (item.run || !"agent".equals(Api.first(item.data, "actor_type"))
-                        || !searchTarget.equals("run/" + item.taskId()) || cardKey(item).isEmpty()) continue;
+                        || !messageTarget.equals("run/" + item.taskId()) || cardKey(item).isEmpty()) continue;
                 CharSequence body = IssueMarkdown.render(item.content, getColor(R.color.page_background));
                 if (IssueMessageSearch.find(term, body) < 0
                         && IssueMessageSearch.find(term, messageAuthor(item)) < 0) continue;
                 String replacement = cardKey(item);
-                if (viewportToRestore != null && searchTarget.equals(viewportToRestore.key)) {
+                if (viewportToRestore != null && messageTarget.equals(viewportToRestore.key)) {
                     viewportToRestore = new Viewport(replacement, viewportToRestore.offset, viewportToRestore.scrollY);
                 }
-                searchTarget = replacement;
+                messageTarget = replacement;
                 return i;
             }
             if (timelineRuns == null || runsUnavailable) return -1;
         }
-        if (searchJumpPending) Toast.makeText(this, "这条消息已不可用", Toast.LENGTH_SHORT).show();
-        searchTarget = null;
-        searchJumpPending = false;
+        if (messageJumpPending) Toast.makeText(this, "这条消息已不可用", Toast.LENGTH_SHORT).show();
+        messageTarget = null;
+        messageJumpPending = false;
         return -1;
     }
 
@@ -913,6 +1007,22 @@ public final class IssueDetailActivity extends BaseActivity {
         return "system".equals(actor) ? "系统" : "成员";
     }
 
+    private String replyPreview(String parent) {
+        IssueContext.Item item = replySources.get(parent);
+        return item == null ? "引用的消息暂不可用" : "引用 · " + messageAuthor(item) + " · " + replyExcerpt(parent);
+    }
+
+    private String replyExcerpt(String parent) {
+        return replyExcerpts.computeIfAbsent(parent, key -> {
+            String summary = IssueMarkdown.render(replySources.get(key).content, getColor(R.color.page_background)).toString()
+                    .replaceAll("\\p{javaWhitespace}+", " ").trim();
+            if (summary.isEmpty()) summary = "附件";
+            int count = summary.codePointCount(0, summary.length());
+            if (count > 90) summary = summary.substring(0, summary.offsetByCodePoints(0, 90)) + "…";
+            return summary;
+        });
+    }
+
     private View renderContextItem(IssueContext.Item item) {
         JSONObject json = item.data;
         boolean agent = item.run || "agent".equals(Api.first(json, "actor_type"));
@@ -922,9 +1032,9 @@ public final class IssueDetailActivity extends BaseActivity {
         card.setPadding(dp(14), dp(4), dp(10), dp(8));
         String key = cardKey(item);
         boolean highlighted = key.equals(inboxHighlight);
-        boolean searchMatch = key.equals(searchTarget);
+        boolean located = key.equals(messageTarget);
         card.setBackground(shape(highlighted ? R.color.accent_soft : R.color.surface,
-                searchMatch ? R.color.accent : R.color.line, 12));
+                located ? R.color.accent : R.color.line, 12));
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout attribution = new LinearLayout(this);
@@ -932,28 +1042,43 @@ public final class IssueDetailActivity extends BaseActivity {
         attribution.setPadding(0, dp(5), dp(4), dp(5));
         TextView header = label(name, 15, R.color.ink);
         header.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        java.util.regex.Pattern term = searchMatch ? IssueMessageSearch.pattern(searchTerm) : null;
+        java.util.regex.Pattern term = located && !targetTerm.isEmpty() ? IssueMessageSearch.pattern(targetTerm) : null;
         if (term != null) {
             header.setText(IssueMessageSearch.highlight(this, name,
-                    IssueMessageSearch.find(term, name), searchTerm.length()));
+                    IssueMessageSearch.find(term, name), targetTerm.length()));
         }
         attribution.addView(header);
         String when = IssueText.date(item.when);
         String detail = agent ? "智能体回复" : "任务评论";
-        if (!item.run && !Api.first(json, "parent_id").isEmpty()) detail += " · 线程回复";
         if (highlighted) detail += " · 关联通知";
         attribution.addView(label(detail + (when.isEmpty() ? "" : "  ·  " + when), 13, R.color.muted));
         headerRow.addView(attribution, new LinearLayout.LayoutParams(0, -2, 1));
         String commentId = item.run ? "" : Api.first(json, "id");
-        if (!commentId.isEmpty()) contextAction(headerRow, "回复", "回复", () -> commentDialog(commentId));
+        if (!commentId.isEmpty()) {
+            if (isConversation(item)) {
+                contextAction(headerRow, "回复", "引用此消息并回复", () -> replyInComposer(commentId));
+            } else contextAction(headerRow, "回复", "回复", () -> commentDialog(commentId));
+        }
         if (item.run) contextAction(headerRow, "记录", "查看执行记录", () -> openRun(item.taskId()));
         card.addView(headerRow, new LinearLayout.LayoutParams(-1, -2));
+        String parentId = item.run ? "" : Api.first(json, "parent_id");
+        if (!parentId.isEmpty()) {
+            String text = replyPreview(parentId);
+            if (replySources.containsKey(parentId)) {
+                Button quote = quoteButton(text, () -> openQuoteSource(parentId));
+                quote.setBackground(shape(R.color.accent_soft, R.color.line, 9));
+                quote.setContentDescription("查看引用原文，" + text);
+                card.addView(quote, new LinearLayout.LayoutParams(-1, -2));
+            } else {
+                card.addView(label(text, 13, R.color.muted));
+            }
+        }
         if (!item.content.isEmpty()) {
             TextView content = addMarkdown(card, item.content);
             if (term != null) {
                 int offset = IssueMessageSearch.find(term, content.getText());
                 if (offset >= 0) {
-                    content.setText(IssueMessageSearch.highlight(this, content.getText(), offset, searchTerm.length()));
+                    content.setText(IssueMessageSearch.highlight(this, content.getText(), offset, targetTerm.length()));
                     searchMatchedBody = content;
                     searchMatchOffset = offset;
                 }
@@ -997,9 +1122,9 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void jumpLatest() {
         if (!contextVisible()) return;
-        boolean restoreNewestWindow = searchTarget != null;
-        searchTarget = null;
-        searchJumpPending = false;
+        boolean restoreNewestWindow = messageTarget != null;
+        messageTarget = null;
+        messageJumpPending = false;
         pendingInboxAnchor = null;
         openAtLatest = false;
         explicitLatest = true;
@@ -1015,7 +1140,7 @@ public final class IssueDetailActivity extends BaseActivity {
         openAtLatest = false;
         explicitLatest = false;
         jumpOnRefresh = false;
-        searchJumpPending = false;
+        messageJumpPending = false;
         viewportToRestore = null;
     }
 
@@ -1039,9 +1164,9 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void scheduleViewport() {
         if (!resumed || !contextVisible() || scheduledViewport == scroll) return;
-        boolean searchReady = searchJumpPending && contextCards.containsKey(searchTarget);
+        boolean targetReady = messageJumpPending && contextCards.containsKey(messageTarget);
         if ((!openAtLatest && !explicitLatest && viewportToRestore == null)
-                || (timelineComments == null && !searchReady && (!explicitLatest || latestRow == null))) return;
+                || (timelineComments == null && !targetReady && (!explicitLatest || latestRow == null))) return;
         ScrollView expected = scroll;
         scheduledViewport = expected;
         ViewTreeObserver observer = expected.getViewTreeObserver();
@@ -1071,20 +1196,20 @@ public final class IssueDetailActivity extends BaseActivity {
         if (viewportToRestore == null) return;
         Viewport previous = viewportToRestore;
         View card = contextCards.get(previous.key);
-        if (searchJumpPending && card == null && searchTarget != null) return;
+        if (messageJumpPending && card == null && messageTarget != null) return;
         viewportToRestore = null;
         int destination = previous.scrollY;
         if (card != null) {
             destination = contextRows.getTop() + card.getTop()
                     + Math.min(previous.offset, Math.max(0, card.getHeight() - 1));
             Layout textLayout = searchMatchedBody == null ? null : searchMatchedBody.getLayout();
-            if (searchJumpPending && textLayout != null) {
+            if (messageJumpPending && textLayout != null) {
                 int line = textLayout.getLineForOffset(searchMatchOffset);
                 destination += searchMatchedBody.getTop() + searchMatchedBody.getTotalPaddingTop()
                         + textLayout.getLineTop(Math.max(0, line - 1));
             }
         }
-        searchJumpPending = false;
+        messageJumpPending = false;
         if (scroll.getScrollY() != destination) scroll.scrollTo(0, destination);
     }
 
@@ -1325,6 +1450,8 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void sendTaskComment() {
         if (mutating || taskInput == null) return;
+        String parent = quotedCommentId;
+        if (parent != null && !replySources.containsKey(parent)) return;
         String message = taskInput.getText().toString().trim();
         if (message.isEmpty()) {
             taskInput.setError(recipient().isEmpty() ? "请输入评论" : "请输入追问内容");
@@ -1335,8 +1462,9 @@ public final class IssueDetailActivity extends BaseActivity {
         sendingTaskComment = true;
         receipt = "";
         updateTaskComposer();
-        submitComment(null, agent, recipientName(agent), steer, message, comment -> {
+        submitComment(parent, agent, recipientName(agent), steer, message, comment -> {
             sendingTaskComment = false;
+            quotedCommentId = null;
             taskDraft = "";
             taskInput.setText("");
             InputMethodManager keyboard = getSystemService(InputMethodManager.class);
@@ -1356,48 +1484,65 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void submitComment(String parent, String agent, String agentName, String steer, String message,
                                Consumer<JSONObject> success, Consumer<Throwable> failure) {
-        if (commentKey == null || !message.equals(commentText) || !Objects.equals(parent, commentParent)
-                || !agent.equals(commentAgent)) {
+        String scope = commentScope(parent, agent, message);
+        CommentAttempt request = commentAttempts.computeIfAbsent(scope, ignored -> {
             String cleanName = agentName.replaceAll("[\\[\\]\\r\\n]", " ").trim();
-            commentKey = UUID.randomUUID();
-            commentBody = agent.isEmpty() ? message : "[@" + cleanName + "](mention://agent/" + agent + ")\n\n" + message;
-            commentParent = parent;
-            commentText = message;
-            commentAgent = agent;
-            commentRun = steer;
-        }
-        UUID key = commentKey;
-        String content = commentBody;
-        String runToSteer = commentRun;
-        int navigationAtSend = searchNavigation;
+            String prefix = agent.isEmpty() ? "" : "[@" + cleanName + "](mention://agent/" + agent + ")\n\n";
+            return new CommentAttempt(UUID.randomUUID(), prefix, steer);
+        });
+        int navigationAtSend = messageNavigation;
         mutating = true;
         run(() -> {
-            JSONObject data = new JSONObject().put("content", content).put("type", "comment");
+            JSONObject data = new JSONObject().put("content", request.prefix + message).put("type", "comment");
             if (parent != null && !parent.isEmpty()) data.put("parent_id", parent);
-            if (!runToSteer.isEmpty()) data.put("steer_task_ids", new JSONArray().put(runToSteer));
-            JSONObject response = Api.object(api.postWithIdempotency(path() + "/comments", data, key));
+            if (!request.steer.isEmpty()) data.put("steer_task_ids", new JSONArray().put(request.steer));
+            JSONObject response = Api.object(api.postWithIdempotency(path() + "/comments", data, request.id));
             if (Api.first(response, "id").isEmpty()) throw new java.io.IOException("评论发布结果待确认。");
             return response;
         }, comment -> {
             mutating = false;
-            commentKey = null;
-            commentBody = null;
-            commentParent = null;
-            commentText = null;
-            commentAgent = null;
-            commentRun = null;
+            commentAttempts.remove(scope);
             String confirmation = agent.isEmpty() ? "已发送" : followUpReceipt(comment, agent);
             sentReceipts.put(Api.first(comment, "id"), confirmation);
             if (sentReceipts.size() > SAVED_RECEIPTS) {
                 sentReceipts.remove(sentReceipts.keySet().iterator().next());
             }
             success.accept(comment);
-            showPublishedComment(comment, searchNavigation == navigationAtSend && messageSearch == null);
+            showPublishedComment(comment, messageNavigation == navigationAtSend && messageSearch == null);
             if (contextVisible()) contextRows.announceForAccessibility(confirmation);
         }, error -> {
             mutating = false;
             failure.accept(error);
         });
+    }
+
+    private static String commentScope(String parent, String agent, String message) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(message.getBytes(StandardCharsets.UTF_8));
+            return (parent == null ? "" : parent) + "/" + agent + "/" + Base64.encodeToString(digest, Base64.NO_WRAP);
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException(unavailable);
+        }
+    }
+
+    private static final class CommentAttempt {
+        final UUID id;
+        final String prefix;
+        final String steer;
+
+        CommentAttempt(UUID id, String prefix, String steer) {
+            this.id = id;
+            this.prefix = prefix;
+            this.steer = steer;
+        }
+
+        Bundle save() {
+            Bundle state = new Bundle();
+            state.putString("id", id.toString());
+            state.putString("prefix", prefix);
+            state.putString("steer", steer);
+            return state;
+        }
     }
 
     private void showPublishedComment(JSONObject comment, boolean jumpToPublished) {
