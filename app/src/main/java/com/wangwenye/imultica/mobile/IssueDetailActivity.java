@@ -29,6 +29,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
@@ -37,6 +38,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +63,7 @@ public final class IssueDetailActivity extends BaseActivity {
     private final Map<String, CommentAttempt> commentAttempts = new LinkedHashMap<>();
     private final Handler contextHandler = new Handler(Looper.getMainLooper());
     private final Runnable refreshTick = this::refreshContext;
+    private final Runnable saveDraftTick = this::flushLocalDraft;
     private final Map<String, String> agentNames = new HashMap<>();
     private final Map<String, JSONObject> submittedComments = new LinkedHashMap<>();
     private final Map<String, String> sentReceipts = new LinkedHashMap<>();
@@ -124,6 +127,11 @@ public final class IssueDetailActivity extends BaseActivity {
     private Button executionDetails;
     private String displayedSteerRun = "";
     private String taskDraft = "";
+    private ConversationDrafts localDrafts;
+    private String storedDraft;
+    private boolean localDraftDirty;
+    private boolean restoringDraft;
+    private boolean localDraftSaveFailed;
     private String quotedCommentId;
     private String selectedRecipient;
     private String selectedRecipientName = "";
@@ -135,18 +143,22 @@ public final class IssueDetailActivity extends BaseActivity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         id = getIntent().getStringExtra("issue_id");
+        localDrafts = ConversationDrafts.open(this, workspaceId());
         pendingInboxAnchor = state == null ? getIntent().getStringExtra(INBOX_ANCHOR)
                 : state.getString(INBOX_ANCHOR);
         if (state != null) {
             inboxHighlight = state.getString("inbox_highlight");
             inboxTargetUnavailable = state.getBoolean("inbox_target_unavailable");
             downloadId = state.getString("download_id");
-            draft = state.getString("draft", "");
-            taskDraft = state.getString("task_draft", "");
-            quotedCommentId = state.getString("quoted_comment_id");
-            selectedRecipient = state.getString("selected_recipient");
-            selectedRecipientName = state.getString("selected_recipient_name", "");
-            receipt = state.getString("task_receipt", "");
+            if (localDrafts.scopeToken().isEmpty() && !state.containsKey("local_draft_scope")) {
+                draft = state.getString("draft", "");
+                taskDraft = state.getString("task_draft", "");
+                quotedCommentId = state.getString("quoted_comment_id");
+                selectedRecipient = state.getString("selected_recipient");
+                selectedRecipientName = state.getString("selected_recipient_name", "");
+                receipt = state.getString("task_receipt", "");
+                restoreCommentAttempts(state);
+            }
             ArrayList<String> receiptIds = state.getStringArrayList("sent_receipt_ids");
             Bundle receiptLabels = state.getBundle("sent_receipt_labels");
             if (receiptIds != null && receiptLabels != null) {
@@ -170,23 +182,35 @@ public final class IssueDetailActivity extends BaseActivity {
             if (anchor != null) {
                 viewportToRestore = new Viewport(anchor, state.getInt("context_offset"), state.getInt("context_scroll"));
             }
-            restoreCommentAttempts(state);
         }
+        reloadLocalDraft();
         show();
     }
 
     @Override
     protected void onSaveInstanceState(Bundle state) {
+        flushLocalDraft();
         state.putString(INBOX_ANCHOR, pendingInboxAnchor);
         state.putString("inbox_highlight", inboxHighlight);
         state.putBoolean("inbox_target_unavailable", inboxTargetUnavailable);
         state.putString("download_id", downloadId);
-        state.putString("draft", composing == null ? draft : composing.getText().toString());
-        state.putString("task_draft", taskInput == null ? taskDraft : taskInput.getText().toString());
-        state.putString("quoted_comment_id", quotedCommentId);
-        state.putString("selected_recipient", selectedRecipient);
-        state.putString("selected_recipient_name", selectedRecipientName);
-        state.putString("task_receipt", sendingTaskComment ? "发送结果待确认，可重试" : receipt);
+        if (!localDrafts.scopeToken().isEmpty()) {
+            state.putString("local_draft_scope", localDrafts.scopeToken());
+        } else {
+            state.putString("draft", composing == null ? draft : composing.getText().toString());
+            state.putString("task_draft", taskInput == null ? taskDraft : taskInput.getText().toString());
+            state.putString("quoted_comment_id", quotedCommentId);
+            state.putString("selected_recipient", selectedRecipient);
+            state.putString("selected_recipient_name", selectedRecipientName);
+            state.putString("task_receipt", sendingTaskComment ? "发送结果待确认，可重试" : receipt);
+            if (!commentAttempts.isEmpty()) {
+                Bundle attempts = new Bundle();
+                for (Map.Entry<String, CommentAttempt> attempt : commentAttempts.entrySet()) {
+                    attempts.putBundle(attempt.getKey(), attempt.getValue().save());
+                }
+                state.putBundle("comment_attempts", attempts);
+            }
+        }
         if (!sentReceipts.isEmpty()) {
             Bundle receiptLabels = new Bundle();
             for (Map.Entry<String, String> sent : sentReceipts.entrySet()) {
@@ -214,14 +238,102 @@ public final class IssueDetailActivity extends BaseActivity {
             state.putInt("context_offset", viewport.offset);
             state.putInt("context_scroll", viewport.scrollY);
         }
-        if (!commentAttempts.isEmpty()) {
-            Bundle attempts = new Bundle();
-            for (Map.Entry<String, CommentAttempt> attempt : commentAttempts.entrySet()) {
-                attempts.putBundle(attempt.getKey(), attempt.getValue().save());
-            }
-            state.putBundle("comment_attempts", attempts);
-        }
         super.onSaveInstanceState(state);
+    }
+
+    private void reloadLocalDraft() {
+        if (localDraftDirty || mutating || !localDrafts.isCurrent()) return;
+        JSONObject record = localDrafts.load("task", id);
+        String serialized = record == null ? null : record.toString();
+        if (Objects.equals(storedDraft, serialized)) return;
+        storedDraft = serialized;
+        taskDraft = record == null ? "" : record.optString("text");
+        draft = record == null ? "" : record.optString("comment_text");
+        quotedCommentId = record == null ? null : record.optString("quote", null);
+        selectedRecipient = record == null ? null : record.optString("recipient", null);
+        selectedRecipientName = record == null ? "" : record.optString("recipient_name");
+        receipt = record == null ? "" : record.optString("receipt");
+        commentAttempts.clear();
+        JSONObject attempts = record == null ? null : record.optJSONObject("attempts");
+        if (attempts != null) {
+            for (Iterator<String> keys = attempts.keys(); keys.hasNext(); ) {
+                String scope = keys.next();
+                JSONObject attempt = attempts.optJSONObject(scope);
+                if (attempt == null) continue;
+                try {
+                    commentAttempts.put(scope, new CommentAttempt(UUID.fromString(attempt.optString("id")),
+                            attempt.optString("prefix"), attempt.optString("steer")));
+                } catch (IllegalArgumentException ignored) {
+                    // One unreadable request should not prevent the draft from opening.
+                }
+            }
+        }
+        if (taskInput != null) {
+            restoringDraft = true;
+            if (!TextUtils.equals(taskInput.getText(), taskDraft)) {
+                taskInput.setText(taskDraft);
+                taskInput.setSelection(taskInput.length());
+            }
+            restoringDraft = false;
+            updateTaskComposer();
+        }
+    }
+
+    private void queueLocalDraftSave() {
+        if (restoringDraft || !localDrafts.isCurrent()) return;
+        localDraftDirty = true;
+        contextHandler.removeCallbacks(saveDraftTick);
+        contextHandler.postDelayed(saveDraftTick, 350);
+    }
+
+    private void flushLocalDraft() {
+        flushLocalDraft(false);
+    }
+
+    private boolean flushLocalDraft(boolean durable) {
+        contextHandler.removeCallbacks(saveDraftTick);
+        if (localDrafts.scopeToken().isEmpty()) return true;
+        if (!localDrafts.isCurrent()) return false;
+        if (!localDraftDirty) return true;
+        if (taskInput != null) taskDraft = taskInput.getText().toString();
+        if (composing != null) draft = composing.getText().toString();
+        boolean visible = !taskDraft.trim().isEmpty() || quotedCommentId != null;
+        JSONObject record = null;
+        if (visible || !draft.trim().isEmpty() || !commentAttempts.isEmpty()) {
+            try {
+                record = new JSONObject().put("visible", visible);
+                if (visible) {
+                    record.put("text", taskDraft).put("quote", quotedCommentId)
+                            .put("recipient", selectedRecipient).put("recipient_name", selectedRecipientName)
+                            .put("receipt", sendingTaskComment ? "发送结果待确认，可重试" : receipt);
+                }
+                if (!draft.trim().isEmpty()) record.put("comment_text", draft);
+                if (!commentAttempts.isEmpty()) {
+                    JSONObject requests = new JSONObject();
+                    for (Map.Entry<String, CommentAttempt> entry : commentAttempts.entrySet()) {
+                        CommentAttempt attempt = entry.getValue();
+                        requests.put(entry.getKey(), new JSONObject().put("id", attempt.id.toString())
+                                .put("prefix", attempt.prefix).put("steer", attempt.steer));
+                    }
+                    record.put("attempts", requests);
+                }
+            } catch (JSONException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        }
+        String serialized = record == null ? null : record.toString();
+        boolean saved = (!durable && Objects.equals(storedDraft, serialized))
+                || localDrafts.save("task", id, record, durable);
+        if (saved) {
+            storedDraft = serialized;
+            localDraftDirty = false;
+        }
+        boolean failed = !saved;
+        if (failed != localDraftSaveFailed) {
+            localDraftSaveFailed = failed;
+            updateTaskComposer();
+        }
+        return saved;
     }
 
     private void restoreCommentAttempts(Bundle state) {
@@ -249,6 +361,12 @@ public final class IssueDetailActivity extends BaseActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!localDrafts.scopeToken().isEmpty() && !localDrafts.isCurrent()) {
+            startActivity(new Intent(this, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            return;
+        }
+        reloadLocalDraft();
         resumed = true;
         if (contextVisible()) {
             scheduleViewport();
@@ -260,11 +378,13 @@ public final class IssueDetailActivity extends BaseActivity {
     protected void onPause() {
         resumed = false;
         contextHandler.removeCallbacks(refreshTick);
+        flushLocalDraft();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        contextHandler.removeCallbacks(saveDraftTick);
         if (messageSearch != null) messageSearch.dismiss();
         super.onDestroy();
     }
@@ -417,7 +537,10 @@ public final class IssueDetailActivity extends BaseActivity {
         taskInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence value, int start, int before, int count) {}
-            @Override public void afterTextChanged(Editable value) { updateTaskComposer(); }
+            @Override public void afterTextChanged(Editable value) {
+                updateTaskComposer();
+                queueLocalDraftSave();
+            }
         });
         entry.addView(taskInput, new LinearLayout.LayoutParams(0, -2, 1));
         sendButton = actionButton("发送", true, this::sendTaskComment);
@@ -480,6 +603,7 @@ public final class IssueDetailActivity extends BaseActivity {
         receipt = "";
         if (taskInput != null) taskInput.setError(null);
         updateTaskComposer();
+        queueLocalDraftSave();
     }
 
     private void replyInComposer(String commentId) {
@@ -569,6 +693,7 @@ public final class IssueDetailActivity extends BaseActivity {
     }
 
     private void saveTaskInput() {
+        flushLocalDraft();
         if (taskInput != null) taskDraft = taskInput.getText().toString();
         if (composerHost != null) composerHost.removeOnLayoutChangeListener(composerExtent);
         composerHost = null;
@@ -622,8 +747,9 @@ public final class IssueDetailActivity extends BaseActivity {
         sendButton.setEnabled(!sendingTaskComment && !choosingRecipient
                 && (quotedCommentId == null || replySources.containsKey(quotedCommentId)));
         sendButton.setText(sendingTaskComment ? "发送中…" : "发送");
-        if (!TextUtils.equals(sendReceipt.getText(), receipt)) sendReceipt.setText(receipt);
-        sendReceipt.setVisibility(receipt.isEmpty() ? View.GONE : View.VISIBLE);
+        String status = receipt.isEmpty() && localDraftSaveFailed ? "草稿暂未保存到本机" : receipt;
+        if (!TextUtils.equals(sendReceipt.getText(), status)) sendReceipt.setText(status);
+        sendReceipt.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     private void chooseRecipient() {
@@ -667,6 +793,7 @@ public final class IssueDetailActivity extends BaseActivity {
                     selectedRecipientName = selectedRecipient == null || selectedRecipient.isEmpty() ? "" : names.get(which);
                     if (taskInput != null) taskInput.setError(null);
                     updateTaskComposer();
+                    queueLocalDraftSave();
                     dialog.dismiss();
                 }).setNegativeButton("取消", null).show();
     }
@@ -1412,6 +1539,11 @@ public final class IssueDetailActivity extends BaseActivity {
         edit.setMaxLines(8);
         edit.setGravity(android.view.Gravity.TOP);
         edit.setText(draft);
+        edit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable value) { queueLocalDraftSave(); }
+        });
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(22), dp(8), dp(22), 0);
@@ -1422,6 +1554,7 @@ public final class IssueDetailActivity extends BaseActivity {
         dialog.setOnDismissListener(ignored -> {
             draft = edit.getText().toString();
             composing = null;
+            flushLocalDraft();
         });
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String message = edit.getText().toString().trim();
@@ -1474,7 +1607,8 @@ public final class IssueDetailActivity extends BaseActivity {
         }, failure -> {
             sendingTaskComment = false;
             int status = failure instanceof Api.HttpError ? ((Api.HttpError) failure).status : 0;
-            receipt = status == 429 ? "请求过多，稍后重试"
+            receipt = failure instanceof LocalDraftUnavailable ? failure.getMessage()
+                    : status == 429 ? "请求过多，稍后重试"
                     : status == 0 || status >= 500 || status == 408 || status == 409
                     ? "发送结果待确认，可重试" : "发送失败";
             updateTaskComposer();
@@ -1492,11 +1626,23 @@ public final class IssueDetailActivity extends BaseActivity {
         });
         int navigationAtSend = messageNavigation;
         mutating = true;
+        queueLocalDraftSave();
+        if (!flushLocalDraft(true)) {
+            mutating = false;
+            failure.accept(new LocalDraftUnavailable());
+            return;
+        }
         run(() -> {
+            Api requestApi = api;
+            if (!localDrafts.scopeToken().isEmpty()) {
+                String token = AuthStore.load(this);
+                if (token.isEmpty() || !localDrafts.isCurrent()) throw new LocalDraftUnavailable();
+                requestApi = api.usingToken(token);
+            }
             JSONObject data = new JSONObject().put("content", request.prefix + message).put("type", "comment");
             if (parent != null && !parent.isEmpty()) data.put("parent_id", parent);
             if (!request.steer.isEmpty()) data.put("steer_task_ids", new JSONArray().put(request.steer));
-            JSONObject response = Api.object(api.postWithIdempotency(path() + "/comments", data, request.id));
+            JSONObject response = Api.object(requestApi.postWithIdempotency(path() + "/comments", data, request.id));
             if (Api.first(response, "id").isEmpty()) throw new java.io.IOException("评论发布结果待确认。");
             return response;
         }, comment -> {
@@ -1508,11 +1654,15 @@ public final class IssueDetailActivity extends BaseActivity {
                 sentReceipts.remove(sentReceipts.keySet().iterator().next());
             }
             success.accept(comment);
+            queueLocalDraftSave();
+            flushLocalDraft();
             showPublishedComment(comment, messageNavigation == navigationAtSend && messageSearch == null);
             if (contextVisible()) contextRows.announceForAccessibility(confirmation);
         }, error -> {
             mutating = false;
             failure.accept(error);
+            queueLocalDraftSave();
+            flushLocalDraft();
         });
     }
 
@@ -1542,6 +1692,12 @@ public final class IssueDetailActivity extends BaseActivity {
             state.putString("prefix", prefix);
             state.putString("steer", steer);
             return state;
+        }
+    }
+
+    private static final class LocalDraftUnavailable extends IllegalStateException {
+        LocalDraftUnavailable() {
+            super("本次发送未提交，草稿仍可编辑");
         }
     }
 

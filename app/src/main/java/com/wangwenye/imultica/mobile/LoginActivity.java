@@ -49,10 +49,12 @@ public final class LoginActivity extends BaseActivity {
     private EditText personalToken;
     private BrowserLogin pendingLogin;
     private boolean validating;
+    private long loginGeneration;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        loginGeneration = AuthStore.loginGeneration();
         page("登录 iMultica");
         text("在浏览器完成腾讯 iOA 登录和授权后，返回此应用。");
         button("使用 iOA 登录", this::startBrowserLogin);
@@ -187,10 +189,11 @@ public final class LoginActivity extends BaseActivity {
                 if (!PERSONAL_TOKEN.matcher(token).matches()) throw new IOException("Invalid response");
             }
             Object currentUser = api.usingToken(token).get("/api/me");
-            if (!(currentUser instanceof JSONObject) || ((JSONObject) currentUser).optString("id").isEmpty()) {
+            Object id = currentUser instanceof JSONObject ? ((JSONObject) currentUser).opt("id") : null;
+            if (!(id instanceof String) || ((String) id).trim().isEmpty()) {
                 throw new IOException("Invalid account response");
             }
-            return token;
+            return new VerifiedLogin(token, (String) id);
         }, this::finishLogin, failure -> {
             validating = false;
             showStatus(browserSession
@@ -199,10 +202,13 @@ public final class LoginActivity extends BaseActivity {
         });
     }
 
-    private void finishLogin(String token) {
+    private void finishLogin(VerifiedLogin login) {
         if (isFinishing() || isDestroyed()) return;
         try {
-            AuthStore.save(getApplicationContext(), token);
+            if (!AuthStore.saveLogin(getApplicationContext(), login.token, login.accountId, loginGeneration)) {
+                finish();
+                return;
+            }
         } catch (Exception failure) {
             validating = false;
             showStatus("无法安全保存登录信息，请重试。");
@@ -210,6 +216,16 @@ public final class LoginActivity extends BaseActivity {
         }
         setResult(RESULT_OK);
         finish();
+    }
+
+    private static final class VerifiedLogin {
+        final String token;
+        final String accountId;
+
+        VerifiedLogin(String token, String accountId) {
+            this.token = token;
+            this.accountId = accountId;
+        }
     }
 
     private void showStatus(String message) {

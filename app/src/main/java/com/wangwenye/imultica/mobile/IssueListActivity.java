@@ -6,6 +6,7 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -38,10 +39,13 @@ public final class IssueListActivity extends BaseActivity {
     private String projectTitle;
     private EditText search;
     private int restoreScroll = -1;
+    private ConversationDrafts localDrafts;
+    private final Map<String, TextView> draftMarkers = new LinkedHashMap<>();
 
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
+        localDrafts = ConversationDrafts.open(this, workspaceId());
         project = getIntent().getStringExtra("project_id");
         projectTitle = getIntent().getStringExtra("project_title");
         String initialQuery = getIntent().getStringExtra("initial_query");
@@ -60,6 +64,16 @@ public final class IssueListActivity extends BaseActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        draftMarkers.forEach(this::updateDraftMarker);
+    }
+
+    private void updateDraftMarker(String id, TextView marker) {
+        marker.setVisibility(localDrafts.has("task", id) ? View.VISIBLE : View.GONE);
+    }
+
+    @Override
     protected void onSaveInstanceState(Bundle state) {
         state.putString("query", query);
         state.putString("search_draft", search == null ? searchDraft : search.getText().toString());
@@ -73,6 +87,7 @@ public final class IssueListActivity extends BaseActivity {
     }
 
     private void load() {
+        draftMarkers.clear();
         if (search != null) searchDraft = search.getText().toString();
         page(project == null ? "任务" : "项目任务");
         if (projectTitle != null && !projectTitle.isEmpty()) heading(projectTitle);
@@ -253,6 +268,10 @@ public final class IssueListActivity extends BaseActivity {
                     () -> startActivityForResult(workspaceScreen(IssueDetailActivity.class)
                             .putExtra("issue_id", id), CHANGED));
             LinearLayout taskRow = (LinearLayout) body.getChildAt(body.getChildCount() - 1);
+            TextView draftMarker = label("草稿", 13, R.color.accent);
+            draftMarkers.put(id, draftMarker);
+            updateDraftMarker(id, draftMarker);
+            taskRow.addView(draftMarker);
             TextView metadata = label(issueMetadata(issue, ""), 13, R.color.muted);
             metadata.setPadding(0, dp(3), 0, 0);
             taskRow.addView(metadata);

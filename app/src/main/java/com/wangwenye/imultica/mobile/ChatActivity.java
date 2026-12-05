@@ -12,8 +12,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -30,6 +33,10 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -45,19 +52,25 @@ public final class ChatActivity extends BaseActivity {
     private static final int PICK_ATTACHMENT = 31;
     private static final int SAVE_ATTACHMENT = 32;
     private static final long ROSTER_TTL_MS = 30_000;
+    private static final long DRAFT_DELAY_MS = 350;
+    private static final String DRAFT_KIND = "chat";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable poll = () -> refreshThread(false);
-    private final Bundle drafts = new Bundle();
-    private final Bundle submissionText = new Bundle();
-    private final Bundle submissionIds = new Bundle();
-    private final Bundle draftAttachments = new Bundle();
+    private final Runnable persistDraft = this::flushDraft;
+    private final Map<String, JSONObject> unsavedDrafts = new LinkedHashMap<>();
     private final List<JSONObject> history = new ArrayList<>();
     private final Map<String, AgentSummary> agents = new LinkedHashMap<>();
     private final Map<String, View> messageRows = new LinkedHashMap<>();
     private final Set<String> unseenReplies = new LinkedHashSet<>();
 
     private JSONObject session;
+    private ConversationDrafts draftStore;
+    private JSONArray draftAttachments = new JSONArray();
+    private String submissionFingerprint = "";
+    private String submissionId = "";
+    private boolean draftDirty;
+    private boolean draftSaveFailed;
     private JSONObject pending = new JSONObject();
     private JSONObject olderCursor;
     private JSONArray latest = new JSONArray();
@@ -102,11 +115,8 @@ public final class ChatActivity extends BaseActivity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        if (state != null) {
-            restoreBundle(state, "drafts", drafts);
-            restoreBundle(state, "submissionText", submissionText);
-            restoreBundle(state, "submissionIds", submissionIds);
-            restoreBundle(state, "draftAttachments", draftAttachments);
+        draftStore = ConversationDrafts.open(this, workspaceId());
+        if (state != null && draftStore.isCurrent() && draftStore.scopeToken().equals(state.getString("draft_scope"))) {
             uploadSession = state.getString("uploadSession");
             downloadId = state.getString("downloadId");
             archivedList = state.getBoolean("archivedList");
@@ -123,18 +133,10 @@ public final class ChatActivity extends BaseActivity {
         showList();
     }
 
-    private static void restoreBundle(Bundle state, String key, Bundle target) {
-        Bundle saved = state.getBundle(key);
-        if (saved != null) target.putAll(saved);
-    }
-
     @Override
     protected void onSaveInstanceState(Bundle state) {
-        saveDraft();
-        state.putBundle("drafts", drafts);
-        state.putBundle("submissionText", submissionText);
-        state.putBundle("submissionIds", submissionIds);
-        state.putBundle("draftAttachments", draftAttachments);
+        flushDraft();
+        state.putString("draft_scope", draftStore.scopeToken());
         state.putString("uploadSession", uploadSession);
         state.putString("downloadId", downloadId);
         state.putBoolean("archivedList", archivedList);
@@ -146,6 +148,24 @@ public final class ChatActivity extends BaseActivity {
     protected void onResume() {
         super.onResume();
         foreground = true;
+        if (!draftStore.isCurrent()) {
+            ConversationDrafts current = ConversationDrafts.open(this, workspaceId());
+            if (!draftStore.scopeToken().equals(current.scopeToken())) {
+                unsavedDrafts.clear();
+                session = null;
+                input = null;
+                uploadSession = null;
+                downloadId = null;
+                archivedList = false;
+                draftDirty = false;
+                agents.clear();
+                rosterFetchedAt = -1;
+                draftStore = current;
+                showList();
+                return;
+            }
+            draftStore = current;
+        }
         if (session != null) refreshThread(false);
     }
 
@@ -153,7 +173,7 @@ public final class ChatActivity extends BaseActivity {
     protected void onPause() {
         foreground = false;
         handler.removeCallbacks(poll);
-        saveDraft();
+        flushDraft();
         super.onPause();
     }
 
@@ -170,7 +190,7 @@ public final class ChatActivity extends BaseActivity {
     }
 
     private void showList() {
-        saveDraft();
+        flushDraft();
         handler.removeCallbacks(poll);
         session = null;
         input = null;
@@ -255,6 +275,7 @@ public final class ChatActivity extends BaseActivity {
         headline.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
         String state = item.optBoolean("pinned") ? "置顶" : "";
         if (item.optBoolean("has_unread")) state = join(state, "未读");
+        if (hasDraft(value(item, "id"))) state = join(state, "草稿");
         if (!state.isEmpty()) {
             TextView marker = singleLine(state, 12, R.color.muted);
             marker.setPadding(dp(8), 0, 0, 0);
@@ -353,7 +374,7 @@ public final class ChatActivity extends BaseActivity {
     }
 
     private void openThread(JSONObject item) {
-        saveDraft();
+        flushDraft();
         handler.removeCallbacks(poll);
         session = item;
         pendingAgentPicker = false;
@@ -448,7 +469,16 @@ public final class ChatActivity extends BaseActivity {
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         input.setMaxLines(5);
         input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(24000)});
-        input.setText(drafts.getString(sessionId(), ""));
+        JSONObject restored = restoreDraft(sessionId());
+        input.setText(value(restored, "text"));
+        input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable value) {
+                draftChanged();
+                updateComposer();
+            }
+        });
         attachButton = quietButton("＋", this::chooseAttachment);
         attachButton.setContentDescription("添加附件");
         row.addView(attachButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
@@ -772,12 +802,8 @@ public final class ChatActivity extends BaseActivity {
     private void sendMessage() {
         if (sending || uploading || archived()) return;
         String draft = input.getText().toString();
-        String id = sessionId();
-        JSONArray attachments = attachmentsFor(id);
-        JSONArray attachmentIds = new JSONArray();
-        for (int i = 0; i < attachments.length(); i++) {
-            attachmentIds.put(value(attachments.optJSONObject(i), "id"));
-        }
+        JSONArray attachments = draftAttachments;
+        JSONArray attachmentIds = attachmentIds();
         if (draft.trim().isEmpty() && attachmentIds.length() == 0) {
             input.setError("请输入消息或添加附件");
             return;
@@ -786,18 +812,33 @@ public final class ChatActivity extends BaseActivity {
         int requestScreen = screen;
         String workspace = workspaceId();
         String path = sessionPath();
-        String fingerprint = attachmentIds.toString() + "\n" + content;
-        if (!fingerprint.equals(submissionText.getString(id))) {
-            submissionText.putString(id, fingerprint);
-            submissionIds.putString(id, UUID.randomUUID().toString());
+        String fingerprint = fingerprint(content, attachmentIds);
+        if (submissionId.isEmpty() || !fingerprint.equals(submissionFingerprint)) {
+            submissionFingerprint = fingerprint;
+            submissionId = UUID.randomUUID().toString();
         }
-        String submission = submissionIds.getString(id);
+        String submission = submissionId;
+        draftDirty = true;
+        flushDraft(true);
+        if (draftSaveFailed || !draftStore.isCurrent()) {
+            error(new IOException("手机未能保存发送标识，草稿仍在输入区，可重试。"));
+            return;
+        }
         sending = true;
         updateComposer();
-        run(() -> requireObject(api.send("POST", path + "/messages",
-                new JSONObject().put("content", content).put("steer", true).put("submission_id", submission)
-                        .put("attachment_ids", attachmentIds),
-                "workspace_id", workspace)), receipt -> {
+        ConversationDrafts store = draftStore;
+        run(() -> {
+            JSONObject receipt = requireObject(draftApi(store).send("POST", path + "/messages",
+                    new JSONObject().put("content", content).put("steer", true).put("submission_id", submission)
+                            .put("attachment_ids", attachmentIds),
+                    "workspace_id", workspace));
+            if (value(receipt, "message_id").isEmpty()
+                    || attachmentIds.length() > 0 && receipt.optJSONArray("attachment_ids") == null) {
+                throw new IOException("发送结果待确认，可重试。");
+            }
+            return receipt;
+        }, receipt -> {
+            if (screen != requestScreen || !store.isCurrent()) return;
             JSONArray unsent = new JSONArray();
             JSONArray accepted = receipt.optJSONArray("attachment_ids");
             if (accepted != null) {
@@ -806,15 +847,14 @@ public final class ChatActivity extends BaseActivity {
                     if (!contains(accepted, value(file, "id"))) unsent.put(file);
                 }
             }
-            if (submission.equals(submissionIds.getString(id))) {
-                submissionText.remove(id);
-                submissionIds.remove(id);
-                if (draft.equals(drafts.getString(id))) drafts.remove(id);
-                draftAttachments.putString(id, unsent.toString());
-                if (id.equals(sessionId()) && input.getText().toString().equals(draft)) input.setText("");
-            }
-            if (screen != requestScreen) return;
             sending = false;
+            if (submission.equals(submissionId)) {
+                clearSubmission();
+                draftAttachments = unsent;
+                if (input.getText().toString().equals(draft)) input.setText("");
+                draftDirty = true;
+                flushDraft();
+            }
             renderDraftAttachments();
             updateComposer();
             refreshThread(true);
@@ -822,11 +862,19 @@ public final class ChatActivity extends BaseActivity {
                 error(new IllegalStateException("消息已发送，部分附件未发送，仍保留在输入区"));
             }
         }, failure -> {
-            if (screen != requestScreen) return;
+            if (screen != requestScreen || !store.isCurrent()) return;
             sending = false;
             updateComposer();
             error(failure);
         });
+    }
+
+    private Api draftApi(ConversationDrafts store) throws Exception {
+        String token = AuthStore.load(this);
+        if (token.isEmpty() || !store.isCurrent()) {
+            throw new IOException("登录状态已变更，请重新打开对话。");
+        }
+        return api.usingToken(token);
     }
 
     private void confirmStop() {
@@ -1015,18 +1063,21 @@ public final class ChatActivity extends BaseActivity {
         int requestScreen = screen;
         uploading = true;
         updateComposer();
-        run(() -> api.upload(file, displayName(file), "chat_session_id", target), uploaded -> {
-            if (screen != requestScreen) return;
+        ConversationDrafts store = draftStore;
+        run(() -> draftApi(store).upload(file, displayName(file), "chat_session_id", target), uploaded -> {
+            if (screen != requestScreen || !store.isCurrent()) return;
             uploading = false;
             if (value(uploaded, "id").isEmpty()) {
                 error(new IllegalStateException("上传响应缺少附件标识"));
             } else {
                 addDraftAttachment(uploaded);
+                draftDirty = true;
+                flushDraft();
                 renderDraftAttachments();
             }
             updateComposer();
         }, failure -> {
-            if (screen != requestScreen) return;
+            if (screen != requestScreen || !store.isCurrent()) return;
             uploading = false;
             updateComposer();
             error(failure);
@@ -1041,20 +1092,20 @@ public final class ChatActivity extends BaseActivity {
         return "附件";
     }
 
-    private JSONArray attachmentsFor(String sessionId) {
-        try {
-            return new JSONArray(draftAttachments.getString(sessionId, "[]"));
-        } catch (org.json.JSONException ignored) {
-            return new JSONArray();
+    private JSONArray attachmentIds() {
+        JSONArray ids = new JSONArray();
+        for (int i = 0; i < draftAttachments.length(); i++) {
+            String id = value(draftAttachments.optJSONObject(i), "id");
+            if (!id.isEmpty()) ids.put(id);
         }
+        return ids;
     }
 
     private void addDraftAttachment(JSONObject file) {
         String id = value(file, "id");
         if (id.isEmpty()) return;
-        JSONArray files = attachmentsFor(sessionId());
-        for (int i = 0; i < files.length(); i++) {
-            if (id.equals(value(files.optJSONObject(i), "id"))) return;
+        for (int i = 0; i < draftAttachments.length(); i++) {
+            if (id.equals(value(draftAttachments.optJSONObject(i), "id"))) return;
         }
         JSONObject metadata = new JSONObject();
         try {
@@ -1063,13 +1114,12 @@ public final class ChatActivity extends BaseActivity {
         } catch (org.json.JSONException impossible) {
             throw new IllegalStateException(impossible);
         }
-        files.put(metadata);
-        draftAttachments.putString(sessionId(), files.toString());
+        draftAttachments.put(metadata);
     }
 
     private void renderDraftAttachments() {
         attachmentList.removeAllViews();
-        JSONArray files = attachmentsFor(sessionId());
+        JSONArray files = draftAttachments;
         if (archived() || files.length() == 0) {
             attachmentsScroll.setVisibility(View.GONE);
             return;
@@ -1081,9 +1131,9 @@ public final class ChatActivity extends BaseActivity {
             String name = value(file, "filename");
             Button chip = action(attachmentList, "移除 · " + (name.isEmpty() ? "附件" : name), () -> {
                 if (sending || uploading) return;
-                JSONArray current = attachmentsFor(sessionId());
-                current.remove(index);
-                draftAttachments.putString(sessionId(), current.toString());
+                draftAttachments.remove(index);
+                draftDirty = true;
+                flushDraft();
                 renderDraftAttachments();
             });
             chip.setSingleLine(true);
@@ -1111,6 +1161,14 @@ public final class ChatActivity extends BaseActivity {
         if (!archived() && !runUnavailable && queued != null && queued.length() > 0) {
             message = join(message, "后续排队 " + queued.length() + " 条");
         }
+        if (!archived() && !sending && !submissionId.isEmpty()) {
+            String content = input.getText().toString();
+            if (submissionFingerprint.equals(fingerprint(content.trim().isEmpty() ? "附件" : content,
+                    attachmentIds()))) {
+                message = join(message, "上次发送未确认，可重试");
+            }
+        }
+        if (draftSaveFailed) message = join(message, "草稿暂未保存到此设备");
         if (threadLoaded && messagesUnavailable) message = join(message, "消息暂时无法更新");
         if (!TextUtils.equals(activityStatus.getText(), message)) activityStatus.setText(message);
         activityStatus.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
@@ -1148,11 +1206,71 @@ public final class ChatActivity extends BaseActivity {
         input.setSelection(input.length());
     }
 
-    private void saveDraft() {
-        if (session == null || input == null) return;
-        String draft = input.getText().toString();
-        if (draft.isEmpty()) drafts.remove(sessionId());
-        else drafts.putString(sessionId(), draft);
+    private JSONObject restoreDraft(String id) {
+        boolean hasUnsaved = draftStore.isCurrent() && unsavedDrafts.containsKey(id);
+        JSONObject saved = hasUnsaved ? unsavedDrafts.get(id) : draftStore.load(DRAFT_KIND, id);
+        JSONArray files = saved == null ? null : saved.optJSONArray("attachments");
+        draftAttachments = files == null ? new JSONArray() : files;
+        submissionFingerprint = value(saved, "submission_fingerprint");
+        submissionId = value(saved, "submission_id");
+        draftDirty = hasUnsaved;
+        draftSaveFailed = hasUnsaved;
+        return saved;
+    }
+
+    private boolean hasDraft(String id) {
+        if (!draftStore.isCurrent()) return false;
+        JSONObject edited = unsavedDrafts.get(id);
+        return edited == null ? draftStore.has(DRAFT_KIND, id) : edited.length() > 0;
+    }
+
+    private void draftChanged() {
+        if (input.length() == 0 && draftAttachments.length() == 0) clearSubmission();
+        draftDirty = true;
+        handler.removeCallbacks(persistDraft);
+        handler.postDelayed(persistDraft, DRAFT_DELAY_MS);
+    }
+
+    private void flushDraft() {
+        flushDraft(false);
+    }
+
+    private void flushDraft(boolean durable) {
+        handler.removeCallbacks(persistDraft);
+        if (!draftDirty || session == null || input == null || !draftStore.isCurrent()) return;
+        String id = sessionId();
+        String content = input.getText().toString();
+        JSONObject payload = null;
+        if (content.isEmpty() && draftAttachments.length() == 0) {
+            clearSubmission();
+        } else {
+            try {
+                payload = new JSONObject().put("text", content).put("attachments", draftAttachments)
+                        .put("submission_fingerprint", submissionFingerprint).put("submission_id", submissionId);
+            } catch (org.json.JSONException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        }
+        boolean wasFailed = draftSaveFailed;
+        draftDirty = !draftStore.save(DRAFT_KIND, id, payload, durable);
+        draftSaveFailed = draftDirty;
+        if (draftDirty) unsavedDrafts.put(id, payload == null ? new JSONObject() : payload);
+        else unsavedDrafts.remove(id);
+        if (wasFailed != draftSaveFailed) updateComposer();
+    }
+
+    private void clearSubmission() {
+        submissionFingerprint = "";
+        submissionId = "";
+    }
+
+    private static String fingerprint(String content, JSONArray attachmentIds) {
+        try {
+            byte[] bytes = (attachmentIds.toString() + "\n" + content).getBytes(StandardCharsets.UTF_8);
+            return Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes), Base64.NO_WRAP);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
 
     private boolean archived() {
