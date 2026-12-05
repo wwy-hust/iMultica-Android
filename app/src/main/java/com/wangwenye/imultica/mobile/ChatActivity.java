@@ -18,10 +18,12 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -31,8 +33,10 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 public final class ChatActivity extends BaseActivity {
@@ -50,6 +54,8 @@ public final class ChatActivity extends BaseActivity {
     private final Bundle draftAttachments = new Bundle();
     private final List<JSONObject> history = new ArrayList<>();
     private final Map<String, AgentSummary> agents = new LinkedHashMap<>();
+    private final Map<String, View> messageRows = new LinkedHashMap<>();
+    private final Set<String> unseenReplies = new LinkedHashSet<>();
 
     private JSONObject session;
     private JSONObject pending = new JSONObject();
@@ -58,6 +64,7 @@ public final class ChatActivity extends BaseActivity {
     private boolean foreground;
     private boolean archivedList;
     private boolean refreshing;
+    private boolean refreshingRun;
     private boolean refreshAgain;
     private boolean loadingOlder;
     private boolean sending;
@@ -65,6 +72,14 @@ public final class ChatActivity extends BaseActivity {
     private boolean mutating;
     private boolean listLoading;
     private boolean threadLoaded;
+    private boolean messagesUnavailable;
+    private boolean runUnavailable;
+    private boolean renderingMessages;
+    private int messageRenderPass;
+    private ReadingPosition renderAnchor;
+    private JSONObject deferredTail;
+    private boolean readRequestPending;
+    private String lastReadMessageId = "";
     private boolean pendingAgentPicker;
     private int rosterScreen = -1;
     private long rosterFetchedAt = -1;
@@ -82,6 +97,7 @@ public final class ChatActivity extends BaseActivity {
     private Button attachButton;
     private Button sendButton;
     private Button stopButton;
+    private Button latestButton;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -345,12 +361,22 @@ public final class ChatActivity extends BaseActivity {
         conversations = null;
         ++screen;
         refreshing = false;
+        refreshingRun = false;
         refreshAgain = false;
         loadingOlder = false;
         sending = false;
         uploading = false;
         mutating = false;
         threadLoaded = false;
+        messagesUnavailable = false;
+        runUnavailable = false;
+        renderingMessages = false;
+        renderAnchor = null;
+        deferredTail = null;
+        readRequestPending = false;
+        lastReadMessageId = "";
+        unseenReplies.clear();
+        messageRows.clear();
         olderCursor = null;
         history.clear();
         latest = new JSONArray();
@@ -368,6 +394,8 @@ public final class ChatActivity extends BaseActivity {
         body.addView(transcript);
         label(transcript, "正在加载消息…");
         buildComposer();
+        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> updateReadingPosition());
+        focusPage();
         refreshThread(true);
         loadAgents(false);
     }
@@ -399,6 +427,12 @@ public final class ChatActivity extends BaseActivity {
         stopButton = quietButton("停止", this::confirmStop);
         controls.addView(stopButton);
         footer.addView(controls, new LinearLayout.LayoutParams(-1, -2));
+        latestButton = quietButton("最新消息", this::jumpToLatest);
+        latestButton.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        latestButton.setVisibility(View.GONE);
+        LinearLayout.LayoutParams latestLayout = new LinearLayout.LayoutParams(-2, -2);
+        latestLayout.gravity = Gravity.END;
+        footer.addView(latestButton, latestLayout);
         attachmentsScroll = new HorizontalScrollView(this);
         attachmentsScroll.setHorizontalScrollBarEnabled(false);
         attachmentList = new LinearLayout(this);
@@ -427,6 +461,11 @@ public final class ChatActivity extends BaseActivity {
 
     private void refreshThread(boolean manual) {
         if (session == null || !manual && !foreground) return;
+        refreshMessages(manual);
+        refreshRunStatus();
+    }
+
+    private void refreshMessages(boolean manual) {
         if (refreshing) {
             if (manual) refreshAgain = true;
             return;
@@ -436,46 +475,114 @@ public final class ChatActivity extends BaseActivity {
         int requestScreen = screen;
         String path = sessionPath();
         String workspace = workspaceId();
-        run(() -> new ThreadSnapshot(
-                requireObject(api.get(path + "/messages/page", "limit", Integer.toString(PAGE_SIZE),
-                        "workspace_id", workspace)),
-                requireObject(api.get(path + "/pending-task", "workspace_id", workspace))), result -> {
+        run(() -> requireObject(api.get(path + "/messages/page", "limit", Integer.toString(PAGE_SIZE),
+                "workspace_id", workspace)), page -> {
             if (screen != requestScreen) return;
-            refreshing = false;
-            if (!threadLoaded || !latest.toString().equals(result.messages.toString())) {
-                boolean atEnd = !threadLoaded || !scroll.canScrollVertically(1);
-                appendPreviousTail(result.messages);
-                latest = result.messages;
-                if (history.isEmpty()) olderCursor = result.cursor;
-                boolean firstRead = !threadLoaded;
-                threadLoaded = true;
-                renderMessages(atEnd);
-                if (!archived() && (firstRead || atEnd)) {
-                    run(() -> api.send("POST", path + "/read", new JSONObject(), "workspace_id", workspace),
-                            ignored -> {}, ignored -> {});
-                }
+            boolean recovering = messagesUnavailable;
+            messagesUnavailable = false;
+            JSONArray messages = page.optJSONArray("messages");
+            if (messages == null) {
+                onMessagesUnavailable();
+            } else if (!threadLoaded || recovering || !latest.toString().equals(messages.toString())) {
+                acceptMessages(page, messages);
+            } else if (deferredTail != null) {
+                deferredTail = null;
             }
-            pending = result.pending;
-            updateComposer();
-            if (refreshAgain) {
-                refreshAgain = false;
-                refreshThread(true);
-            } else {
-                schedulePoll();
-            }
+            finishMessageRefresh();
         }, failure -> {
             if (screen != requestScreen) return;
-            refreshing = false;
-            refreshAgain = false;
-            activityStatus.setVisibility(View.VISIBLE);
-            activityStatus.setText("暂时无法刷新消息");
-            if (manual) error(failure);
-            if (foreground) handler.postDelayed(poll, 15000);
+            onMessagesUnavailable();
+            if (manual && failure instanceof Api.HttpError && ((Api.HttpError) failure).status == 401) error(failure);
+            finishMessageRefresh();
         });
     }
 
+    private void refreshRunStatus() {
+        if (refreshingRun) return;
+        refreshingRun = true;
+        int requestScreen = screen;
+        String path = sessionPath();
+        String workspace = workspaceId();
+        run(() -> requireObject(api.get(path + "/pending-task", "workspace_id", workspace)), result -> {
+            if (screen != requestScreen) return;
+            pending = result;
+            runUnavailable = false;
+            refreshingRun = false;
+            updateComposer();
+        }, failure -> {
+            if (screen != requestScreen) return;
+            runUnavailable = true;
+            refreshingRun = false;
+            updateComposer();
+        });
+    }
+
+    private void acceptMessages(JSONObject page, JSONArray messages) {
+        boolean atEnd = !threadLoaded || deferredTail == null && !scroll.canScrollVertically(1);
+        if (!atEnd && latest.length() > 0 && messages.length() == PAGE_SIZE && lastOverlap(messages) < 0) {
+            deferredTail = page;
+            return;
+        }
+        deferredTail = null;
+        if (threadLoaded && !atEnd) recordNewReplies(messages);
+        appendPreviousTail(messages);
+        latest = messages;
+        if (history.isEmpty()) olderCursor = page.optJSONObject("next_cursor");
+        threadLoaded = true;
+        renderMessages(atEnd);
+    }
+
+    private void onMessagesUnavailable() {
+        messagesUnavailable = true;
+        if (threadLoaded) return;
+        transcript.removeAllViews();
+        label(transcript, "暂时无法载入消息");
+        action(transcript, "重试消息", () -> refreshThread(true));
+    }
+
+    private void finishMessageRefresh() {
+        updateComposer();
+        updateReadingPosition();
+        refreshing = false;
+        if (refreshAgain) {
+            refreshAgain = false;
+            refreshMessages(true);
+        } else {
+            schedulePoll();
+        }
+    }
+
+    private int lastOverlap(JSONArray messages) {
+        Set<String> previous = new LinkedHashSet<>();
+        for (int i = 0; i < latest.length(); i++) previous.add(value(latest.optJSONObject(i), "id"));
+        previous.remove("");
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            if (previous.contains(value(messages.optJSONObject(i), "id"))) return i;
+        }
+        return -1;
+    }
+
+    private void recordNewReplies(JSONArray messages) {
+        int boundary = lastOverlap(messages);
+        if (boundary < 0) return;
+        for (int i = boundary + 1; i < messages.length(); i++) {
+            JSONObject item = messages.optJSONObject(i);
+            String id = value(item, "id");
+            if (!id.isEmpty() && isReply(item)) unseenReplies.add(id);
+        }
+    }
+
+    private static boolean isReply(JSONObject item) {
+        if (item == null || !"assistant".equals(value(item, "role"))
+                || !value(item, "failure_reason").isEmpty()) return false;
+        String kind = value(item, "message_kind");
+        if ("wakeup".equals(kind) || "no_response".equals(kind)) return false;
+        JSONArray files = item.optJSONArray("attachments");
+        return !value(item, "content").trim().isEmpty() || files != null && files.length() > 0;
+    }
+
     private void appendPreviousTail(JSONArray next) {
-        if (history.isEmpty() || next.length() < PAGE_SIZE) return;
+        if (next.length() < PAGE_SIZE) return;
         JSONObject first = next.optJSONObject(0);
         if (first == null) return;
         String firstId = value(first, "id");
@@ -499,7 +606,11 @@ public final class ChatActivity extends BaseActivity {
     }
 
     private void renderMessages(boolean scrollToEnd) {
+        renderAnchor = scrollToEnd ? null : renderingMessages ? renderAnchor : readingPosition();
+        int pass = ++messageRenderPass;
+        renderingMessages = true;
         transcript.removeAllViews();
+        messageRows.clear();
         if (olderCursor != null) action(transcript, "加载更早的消息", this::loadOlder);
         if (history.isEmpty() && latest.length() == 0) label(transcript, "还没有消息");
         for (JSONObject message : history) renderMessage(message, false);
@@ -507,9 +618,81 @@ public final class ChatActivity extends BaseActivity {
             JSONObject message = latest.optJSONObject(i);
             if (message != null) renderMessage(message, i == latest.length() - 1);
         }
-        if (scrollToEnd) scroll.post(() -> {
-            if (session != null) scroll.scrollTo(0, body.getBottom());
+        ScrollView current = scroll;
+        ViewTreeObserver observer = current.getViewTreeObserver();
+        observer.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                (observer.isAlive() ? observer : current.getViewTreeObserver()).removeOnPreDrawListener(this);
+                if (session != null && current == scroll && pass == messageRenderPass) {
+                    if (renderAnchor == null) current.scrollTo(0, body.getBottom());
+                    else applyReadingPosition(renderAnchor);
+                    renderingMessages = false;
+                    updateReadingPosition();
+                }
+                return true;
+            }
         });
+        current.invalidate();
+    }
+
+    private ReadingPosition readingPosition() {
+        int y = scroll.getScrollY();
+        for (Map.Entry<String, View> row : messageRows.entrySet()) {
+            int top = transcript.getTop() + row.getValue().getTop();
+            if (y < top + row.getValue().getHeight()) return new ReadingPosition(row.getKey(), y - top, y);
+        }
+        return new ReadingPosition("", 0, y);
+    }
+
+    private void applyReadingPosition(ReadingPosition position) {
+        View anchor = messageRows.get(position.id);
+        int y = anchor == null ? position.scrollY : transcript.getTop() + anchor.getTop()
+                + Math.min(position.offset, Math.max(0, anchor.getHeight() - 1));
+        scroll.scrollTo(0, y);
+    }
+
+    private void jumpToLatest() {
+        if (deferredTail != null) {
+            latest = deferredTail.optJSONArray("messages");
+            olderCursor = deferredTail.optJSONObject("next_cursor");
+            history.clear();
+            deferredTail = null;
+            unseenReplies.clear();
+            renderMessages(true);
+            return;
+        }
+        scroll.scrollTo(0, body.getBottom());
+        updateReadingPosition();
+    }
+
+    private void updateReadingPosition() {
+        if (renderingMessages || !threadLoaded || session == null) return;
+        if (deferredTail == null && !scroll.canScrollVertically(1)) {
+            unseenReplies.clear();
+            markLatestRead();
+        }
+        updateLatestButton();
+    }
+
+    private void updateLatestButton() {
+        String label = deferredTail != null ? "有新消息" : unseenReplies.isEmpty() ? "最新消息" : unseenReplies.size() + " 条新回复";
+        if (!TextUtils.equals(latestButton.getText(), label)) latestButton.setText(label);
+        latestButton.setVisibility(threadLoaded && (deferredTail != null || scroll.canScrollVertically(1) || !unseenReplies.isEmpty())
+                ? View.VISIBLE : View.GONE);
+    }
+
+    private void markLatestRead() {
+        if (archived() || messagesUnavailable || !foreground || readRequestPending || latest.length() == 0) return;
+        String id = value(latest.optJSONObject(latest.length() - 1), "id");
+        if (id.isEmpty() || id.equals(lastReadMessageId)) return;
+        readRequestPending = true;
+        String path = sessionPath();
+        String workspace = workspaceId();
+        run(() -> api.send("POST", path + "/read", new JSONObject(), "workspace_id", workspace), ignored -> {
+            lastReadMessageId = id;
+            readRequestPending = false;
+        }, failure -> readRequestPending = false);
     }
 
     private void renderMessage(JSONObject message, boolean isLast) {
@@ -518,6 +701,8 @@ public final class ChatActivity extends BaseActivity {
         String author = userMessage ? "你" : (name.isEmpty() ? "智能体" : name);
         if ("wakeup".equals(value(message, "message_kind"))) author = "会话唤醒";
         LinearLayout bubble = card(transcript, userMessage);
+        String messageId = value(message, "id");
+        if (!messageId.isEmpty()) messageRows.put(messageId, bubble);
         LinearLayout line = new LinearLayout(this);
         line.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = singleLine(author, 13, R.color.ink);
@@ -567,6 +752,7 @@ public final class ChatActivity extends BaseActivity {
                         "workspace_id", workspace)), result -> {
             if (screen != requestScreen) return;
             loadingOlder = false;
+            if (olderCursor != cursor) return;
             JSONArray messages = Api.array(result, "messages");
             List<JSONObject> page = new ArrayList<>();
             for (int i = 0; i < messages.length(); i++) {
@@ -919,9 +1105,13 @@ public final class ChatActivity extends BaseActivity {
         if (archived()) message = "已归档，取消归档后可继续聊天";
         else if (sending) message = "正在发送…";
         else if (uploading) message = "正在上传附件…";
+        else if (runUnavailable) message = "执行状态暂时无法更新";
         else if (!status.isEmpty()) message = pendingText(status);
         JSONArray queued = pending.optJSONArray("queued_tasks");
-        if (!archived() && queued != null && queued.length() > 0) message += " · 后续排队 " + queued.length() + " 条";
+        if (!archived() && !runUnavailable && queued != null && queued.length() > 0) {
+            message = join(message, "后续排队 " + queued.length() + " 条");
+        }
+        if (threadLoaded && messagesUnavailable) message = join(message, "消息暂时无法更新");
         if (!TextUtils.equals(activityStatus.getText(), message)) activityStatus.setText(message);
         activityStatus.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
         input.setVisibility(archived() ? View.GONE : View.VISIBLE);
@@ -931,7 +1121,7 @@ public final class ChatActivity extends BaseActivity {
         attachButton.setVisibility(archived() ? View.GONE : View.VISIBLE);
         attachButton.setEnabled(!sending && !uploading && !mutating);
         stopButton.setVisibility(archived() || value(pending, "task_id").isEmpty() ? View.GONE : View.VISIBLE);
-        stopButton.setEnabled(!mutating);
+        stopButton.setEnabled(!mutating && !runUnavailable);
     }
 
     private static String pendingText(String status) {
@@ -1063,15 +1253,15 @@ public final class ChatActivity extends BaseActivity {
         }
     }
 
-    private static final class ThreadSnapshot {
-        final JSONArray messages;
-        final JSONObject cursor;
-        final JSONObject pending;
+    private static final class ReadingPosition {
+        final String id;
+        final int offset;
+        final int scrollY;
 
-        ThreadSnapshot(JSONObject page, JSONObject pending) {
-            this.messages = Api.array(page, "messages");
-            this.cursor = page.optJSONObject("next_cursor");
-            this.pending = pending;
+        ReadingPosition(String id, int offset, int scrollY) {
+            this.id = id;
+            this.offset = offset;
+            this.scrollY = scrollY;
         }
     }
 }
