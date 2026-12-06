@@ -1,14 +1,17 @@
 package com.wangwenye.imultica.mobile;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.ActivityOptions;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
@@ -18,6 +21,8 @@ import android.text.style.RelativeSizeSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageButton;
@@ -32,6 +37,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 abstract class BaseActivity extends Activity {
     private static final ExecutorService NETWORK = Executors.newFixedThreadPool(4);
@@ -39,6 +45,7 @@ abstract class BaseActivity extends Activity {
     protected LinearLayout body;
     protected ScrollView scroll;
     protected Api api;
+    private MessageImages messageImages;
     private LinearLayout root;
     private LinearLayout toolbar;
     private LinearLayout toolbarTitles;
@@ -55,6 +62,11 @@ abstract class BaseActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         api = new Api(this, workspaceId());
+    }
+
+    protected MessageImages messageImages() {
+        if (messageImages == null) messageImages = new MessageImages(this, api);
+        return messageImages;
     }
 
     @Override
@@ -101,8 +113,9 @@ abstract class BaseActivity extends Activity {
         toolbar = top;
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.setMinimumHeight(dp(isWorkspaceRoot() && !backVisible ? 68 : 56));
-        top.setPadding(dp(backVisible ? 4 : 18), dp(6), dp(18), dp(6));
+        int gutter = pageGutter();
+        top.setMinimumHeight(dp(isWorkspaceRoot() && !backVisible ? 64 : 56));
+        top.setPaddingRelative(dp(backVisible ? 4 : gutter), dp(4), dp(backVisible ? 4 : gutter), dp(4));
         top.setBackgroundColor(getColor(R.color.surface));
         if (backVisible) {
             Button back = quietButton("‹", this::onBackPressed);
@@ -120,13 +133,16 @@ abstract class BaseActivity extends Activity {
             workspace.setEllipsize(android.text.TextUtils.TruncateAt.END);
             titleGroup.addView(workspace);
         }
-        TextView name = label(title, isWorkspaceRoot() && !backVisible ? 25 : 21, R.color.ink);
+        TextView name = label(title, isWorkspaceRoot() && !backVisible ? 24 : 20, R.color.ink);
         toolbarTitle = name;
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         if (Build.VERSION.SDK_INT >= 28) name.setAccessibilityHeading(true);
         titleGroup.addView(name);
         top.addView(titleGroup, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(top, new LinearLayout.LayoutParams(-1, -2));
+        divider(root);
         loading = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         loading.setIndeterminate(true);
         loading.setIndeterminateTintList(ColorStateList.valueOf(getColor(R.color.accent)));
@@ -136,7 +152,7 @@ abstract class BaseActivity extends Activity {
         scroll.setFillViewport(true);
         body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(16), dp(14), dp(16), dp(24));
+        body.setPaddingRelative(dp(gutter), dp(12), dp(gutter), dp(24));
         scroll.addView(body);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
@@ -147,8 +163,22 @@ abstract class BaseActivity extends Activity {
         root.requestFocus();
     }
 
+    protected void animatePageChange() {
+        if (!ValueAnimator.areAnimatorsEnabled()) return;
+        root.setAlpha(0);
+        root.animate().alpha(1).setDuration(140).start();
+    }
+
     protected void toolbarAction(String title, Runnable action) {
         toolbar.addView(quietButton(title, action));
+    }
+
+    protected TextView toolbarSubtitle() {
+        TextView subtitle = label("", 12, R.color.muted);
+        subtitle.setMaxLines(1);
+        subtitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        toolbarTitles.addView(subtitle, new LinearLayout.LayoutParams(-1, -2));
+        return subtitle;
     }
 
     protected void toolbarIdentity(String identifier, String title) {
@@ -202,15 +232,37 @@ abstract class BaseActivity extends Activity {
         TextView view = label(value, 17, R.color.ink);
         view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         if (Build.VERSION.SDK_INT >= 28) view.setAccessibilityHeading(true);
-        view.setPadding(0, dp(16), 0, dp(6));
+        view.setPadding(0, dp(16), 0, dp(8));
         body.addView(view, new LinearLayout.LayoutParams(-1, -2));
     }
 
     protected void text(String value) {
         TextView view = label(value, 15, R.color.ink);
         view.setTextIsSelectable(true);
-        view.setPadding(dp(2), dp(7), dp(2), dp(7));
+        view.setPadding(0, dp(8), 0, dp(8));
         body.addView(view, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    protected void statePanel(String title, String detail, String actionLabel, Runnable action) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), dp(16), dp(16), dp(16));
+        panel.setBackground(shape(R.color.surface, R.color.line, 12));
+        TextView name = label(title, 17, R.color.ink);
+        name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        if (Build.VERSION.SDK_INT >= 28) name.setAccessibilityHeading(true);
+        panel.addView(name);
+        if (!detail.isEmpty()) {
+            TextView message = label(detail, 14, R.color.muted);
+            message.setPadding(0, dp(4), 0, 0);
+            panel.addView(message);
+        }
+        if (action != null) {
+            LinearLayout.LayoutParams position = new LinearLayout.LayoutParams(-2, -2);
+            position.topMargin = dp(8);
+            panel.addView(actionButton(actionLabel, false, action), position);
+        }
+        body.addView(panel, new LinearLayout.LayoutParams(-1, -2));
     }
 
     protected void button(String title, Runnable action) {
@@ -237,14 +289,14 @@ abstract class BaseActivity extends Activity {
         entry.setMinWidth(0);
         entry.setPadding(dp(14), dp(9), dp(14), dp(9));
         entry.setTypeface(Typeface.DEFAULT, primary ? Typeface.BOLD : Typeface.NORMAL);
-        entry.setTextColor(new ColorStateList(
-                new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
-                new int[]{getColor(R.color.muted), getColor(primary ? R.color.on_accent : R.color.ink)}));
-        GradientDrawable fill = shape(primary ? R.color.accent : R.color.surface,
-                primary ? 0 : R.color.line, 13);
+        entry.setTextColor(controlText(primary ? R.color.on_accent : R.color.ink));
+        StateListDrawable fill = new StateListDrawable();
+        fill.addState(new int[]{-android.R.attr.state_enabled}, shape(R.color.surface, R.color.line, 12));
+        fill.addState(new int[]{}, shape(primary ? R.color.accent : R.color.surface,
+                primary ? 0 : R.color.line, 12));
         entry.setBackground(new RippleDrawable(ColorStateList.valueOf(getColor(
                 primary ? R.color.primary_ripple : R.color.ripple)), fill, null));
-        entry.setOnClickListener(view -> action.run());
+        if (action != null) entry.setOnClickListener(view -> action.run());
         return entry;
     }
 
@@ -255,11 +307,29 @@ abstract class BaseActivity extends Activity {
         entry.setTextSize(14);
         entry.setMinHeight(dp(48));
         entry.setMinimumHeight(dp(48));
-        entry.setMinWidth(0);
+        entry.setMinWidth(dp(48));
         entry.setPadding(dp(9), dp(6), dp(9), dp(6));
-        entry.setTextColor(getColor(R.color.accent));
+        entry.setTextColor(controlText(R.color.accent));
+        entry.setBackground(buttonRipple(0, 12));
         if (action != null) entry.setOnClickListener(view -> action.run());
         return entry;
+    }
+
+    protected void setFilterSelected(Button button, boolean selected) {
+        button.setSelected(selected);
+        button.setTypeface(Typeface.DEFAULT, selected ? Typeface.BOLD : Typeface.NORMAL);
+        button.setTextColor(controlText(selected ? R.color.accent : R.color.muted));
+        button.setBackground(buttonRipple(selected ? R.color.accent_soft : 0, 12));
+    }
+
+    private ColorStateList controlText(int color) {
+        return new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
+                new int[]{getColor(R.color.muted), getColor(color)});
+    }
+
+    private RippleDrawable buttonRipple(int fill, int radius) {
+        return new RippleDrawable(ColorStateList.valueOf(getColor(R.color.ripple)), shape(fill, 0, radius),
+                shape(R.color.surface, 0, radius));
     }
 
     protected GradientDrawable shape(int fill, int line, float radius) {
@@ -273,14 +343,13 @@ abstract class BaseActivity extends Activity {
     protected void row(String title, String subtitle, Runnable action) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(15), dp(13), dp(15), dp(13));
-        card.setBackground(shape(R.color.surface, R.color.line, 14));
+        card.setPadding(dp(12), dp(12), dp(12), dp(12));
+        card.setMinimumHeight(dp(48));
+        card.setBackground(shape(R.color.surface, R.color.line, 12));
         if (action != null) {
             card.setFocusable(true);
             card.setClickable(true);
-            TypedValue ripple = new TypedValue();
-            getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
-            card.setForeground(getDrawable(ripple.resourceId));
+            card.setForeground(buttonRipple(0, 12));
             card.setOnClickListener(view -> action.run());
         }
         TextView primary = label(title, 16, R.color.ink);
@@ -298,7 +367,6 @@ abstract class BaseActivity extends Activity {
 
     protected EditText field(String hint, String initial, boolean multiline) {
         EditText edit = new EditText(this);
-        edit.setTextSize(16);
         edit.setHint(hint);
         edit.setSingleLine(!multiline);
         edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -308,8 +376,100 @@ abstract class BaseActivity extends Activity {
             edit.setGravity(Gravity.TOP);
         }
         edit.setText(initial);
-        body.addView(edit, new LinearLayout.LayoutParams(-1, -2));
+        styleField(edit);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(8);
+        body.addView(edit, params);
         return edit;
+    }
+
+    protected void styleField(EditText edit) {
+        edit.setTextSize(16);
+        edit.setTextColor(getColor(R.color.ink));
+        edit.setHintTextColor(getColor(R.color.muted));
+        edit.setMinimumHeight(dp(48));
+        edit.setPaddingRelative(dp(12), dp(8), dp(12), dp(8));
+        StateListDrawable background = new StateListDrawable();
+        GradientDrawable focused = shape(R.color.surface, 0, 12);
+        focused.setStroke(dp(2), getColor(R.color.accent));
+        background.addState(new int[]{android.R.attr.state_focused}, focused);
+        background.addState(new int[]{}, shape(R.color.surface, R.color.line, 12));
+        edit.setBackgroundTintList(null);
+        edit.setBackground(background);
+    }
+
+    protected void showActionSheet(String title, String[] entries, IntConsumer selected) {
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        View previousFocus = getCurrentFocus();
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), dp(12), dp(16), dp(8));
+        GradientDrawable surface = shape(R.color.surface, 0, 0);
+        float corner = dp(20);
+        surface.setCornerRadii(new float[]{corner, corner, corner, corner, 0, 0, 0, 0});
+        panel.setBackground(surface);
+        TextView name = label(title, 18, R.color.ink);
+        name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setPadding(dp(8), dp(4), dp(8), dp(8));
+        if (Build.VERSION.SDK_INT >= 28) {
+            name.setAccessibilityHeading(true);
+            panel.setAccessibilityPaneTitle(title);
+        }
+        panel.addView(name, new LinearLayout.LayoutParams(-1, -2));
+        ScrollView options = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int width, int height) {
+                int maximum = dp(Math.round(getResources().getConfiguration().screenHeightDp * 0.62f));
+                int offered = MeasureSpec.getMode(height) == MeasureSpec.UNSPECIFIED
+                        ? maximum : Math.min(maximum, MeasureSpec.getSize(height));
+                super.onMeasure(width, MeasureSpec.makeMeasureSpec(offered, MeasureSpec.AT_MOST));
+            }
+        };
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (int index = 0; index < entries.length; index++) {
+            int option = index;
+            Button button = quietButton(entries[index], () -> {
+                dialog.dismiss();
+                selected.accept(option);
+            });
+            button.setTextColor(controlText(R.color.ink));
+            button.setTextSize(15);
+            button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            list.addView(button, new LinearLayout.LayoutParams(-1, -2));
+        }
+        options.addView(list);
+        panel.addView(options, new LinearLayout.LayoutParams(-1, -2));
+        divider(panel);
+        Button close = quietButton("关闭", dialog::dismiss);
+        panel.addView(close, new LinearLayout.LayoutParams(-1, -2));
+        dialog.setContentView(panel);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.setOnDismissListener(ignored -> {
+            if (previousFocus != null && previousFocus.isAttachedToWindow()
+                    && !previousFocus.isInTouchMode() && resumed) previousFocus.requestFocus();
+        });
+        Window window = dialog.getWindow();
+        window.setBackgroundDrawableResource(android.R.color.transparent);
+        window.setGravity(Gravity.BOTTOM);
+        window.setWindowAnimations(R.style.AppSheetTransitions);
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        dialog.setTitle(title);
+        dialog.show();
+        window.setLayout(-1, -2);
+    }
+
+    private int pageGutter() {
+        return getResources().getConfiguration().screenWidthDp <= 360 ? 12 : 16;
+    }
+
+    private void divider(LinearLayout container) {
+        View line = new View(this);
+        line.setBackgroundColor(getColor(R.color.line));
+        container.addView(line, new LinearLayout.LayoutParams(-1, dp(1)));
     }
 
     protected Intent workspaceScreen(Class<? extends Activity> activity) {
@@ -337,9 +497,7 @@ abstract class BaseActivity extends Activity {
     }
 
     protected void dock(View view) {
-        View divider = new View(this);
-        divider.setBackgroundColor(getColor(R.color.line));
-        root.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+        divider(root);
         root.addView(view, new LinearLayout.LayoutParams(-1, -2));
     }
 
@@ -349,14 +507,9 @@ abstract class BaseActivity extends Activity {
         Button control = quietButton(name, () -> {
             if (!active) switchWorkspaceTab(destination);
         });
-        control.setSelected(active);
         control.setTextSize(15);
         control.setPadding(0, dp(6), 0, dp(6));
-        control.setTextColor(getColor(active ? R.color.accent : R.color.muted));
-        control.setTypeface(Typeface.DEFAULT, active ? Typeface.BOLD : Typeface.NORMAL);
-        GradientDrawable background = shape(active ? R.color.accent_soft : 0, 0, 14);
-        control.setBackground(new RippleDrawable(ColorStateList.valueOf(getColor(R.color.ripple)),
-                background, shape(R.color.surface, 0, 14)));
+        setFilterSelected(control, active);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
         params.setMarginStart(dp(3));
         params.setMarginEnd(dp(3));

@@ -1,6 +1,5 @@
 package com.wangwenye.imultica.mobile;
 
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.os.Bundle;
 
@@ -22,17 +21,15 @@ public final class WorkspaceMoreActivity extends BaseActivity {
         row("工作区管理", "成员、工作流和自动化", () -> manage(null));
         row("通知偏好", "收件箱通知与自动归档", () -> startActivity(workspaceScreen(NotificationActivity.class)));
         heading("账号");
-        row("切换工作区", "", () -> startActivity(
+        row("切换工作区", workspaceName(), () -> startActivity(
                 new Intent(this, MainActivity.class).putExtra("choose_workspace", true)));
         row("账号设置", "", () -> startActivityForResult(
                 workspaceScreen(SettingsActivity.class), SETTINGS));
     }
 
     private void agentSettings() {
-        new AlertDialog.Builder(this).setTitle("智能体与运行时")
-                .setItems(new String[]{"智能体", "运行时"}, (dialog, which) ->
-                        manage(which == 0 ? "agents" : "runtimes"))
-                .setNegativeButton("返回", null).show();
+        showActionSheet("智能体与运行时", new String[]{"智能体", "运行时"},
+                which -> manage(which == 0 ? "agents" : "runtimes"));
     }
 
     private void manage(String section) {

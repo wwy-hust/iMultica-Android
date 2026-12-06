@@ -85,7 +85,12 @@ public final class ManageActivity extends BaseActivity {
     @Override
     public void onBackPressed() {
         if (backAction == null) super.onBackPressed();
-        else backAction.run();
+        else navigate(backAction);
+    }
+
+    private void navigate(Runnable target) {
+        target.run();
+        animatePageChange();
     }
 
     private void openPage(String title, Runnable back) {
@@ -97,18 +102,34 @@ public final class ManageActivity extends BaseActivity {
         section = null;
         detailId = "";
         openPage("工作区管理", null);
-        for (Section item : Section.values()) button(item.label, () -> showList(item));
+        heading("协作");
+        sectionLink(Section.PROJECTS, "项目进度与任务");
+        sectionLink(Section.MEMBERS, "工作区成员与角色");
+        sectionLink(Section.SQUADS, "小队与成员分工");
+        heading("智能体与运行");
+        sectionLink(Section.AGENTS, "可指派的执行对象");
+        sectionLink(Section.RUNTIMES, "执行设备与并发");
+        sectionLink(Section.SKILLS, "工作区技能");
+        heading("流程");
+        sectionLink(Section.WORKFLOWS, "任务状态与执行规则");
+        sectionLink(Section.AUTOPILOTS, "自动化与运行记录");
+    }
+
+    private void sectionLink(Section selected, String subtitle) {
+        row(selected.label, subtitle, () -> navigate(() -> showList(selected)));
     }
 
     private void showList(Section selected) {
         section = selected;
         detailId = "";
         openPage(selected.label, entry == selected ? null : this::showMenu);
-        button("刷新", () -> showList(selected));
-        if (selected == Section.AGENTS) button("新建智能体", this::createAgent);
-        if (selected == Section.PROJECTS) button("新建项目", () -> editProject(null));
+        toolbarAction("刷新", () -> showList(selected));
+        if (selected == Section.AGENTS) primaryButton("新建智能体", this::createAgent);
+        if (selected == Section.PROJECTS) primaryButton("新建项目", () -> editProject(null));
+        TextView status = loadingText("正在载入" + selected.label + "…");
         run(() -> getList(selected), rows -> {
-            if (rows.length() == 0) text("暂无" + selected.label);
+            body.removeView(status);
+            if (rows.length() == 0) statePanel("暂无" + selected.label, "", null, null);
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject row = rows.optJSONObject(i);
                 if (row == null) continue;
@@ -116,10 +137,10 @@ public final class ManageActivity extends BaseActivity {
                 String subtitle = describe(selected, row);
                 String id = get(row, "id");
                 Runnable action = id.isEmpty() || selected == Section.MEMBERS
-                        ? null : () -> showDetail(selected, id);
+                        ? null : () -> navigate(() -> showDetail(selected, id));
                 row(name, subtitle, action);
             }
-        });
+        }, failure -> displayFailure(status, "无法载入" + selected.label, () -> showList(selected), failure));
     }
 
     private JSONArray getList(Section selected) throws Exception {
@@ -134,7 +155,9 @@ public final class ManageActivity extends BaseActivity {
         section = selected;
         detailId = id;
         openPage(selected.label, () -> showList(selected));
+        TextView status = loadingText("正在载入详情…");
         run(() -> fetchDetail(selected, id), row -> {
+            body.removeView(status);
             heading(displayName(selected, row));
             present(describe(selected, row));
             field("说明", get(row, "description"));
@@ -145,12 +168,13 @@ public final class ManageActivity extends BaseActivity {
                     field("连接状态", row.has("runtime_bound") && !row.optBoolean("runtime_bound")
                             ? "未绑定运行时" : status(get(row, "runtime_availability")));
                     field("智能体指令", get(row, "instructions"));
-                    button("编辑智能体", () -> editAgent(row, ""));
-                    button("更换运行时", () -> chooseRuntime(runtime -> rebindAgent(id, runtime)));
-                    button("近期运行", () -> showRelated(selected, id, "近期运行", path + "/tasks", "tasks",
-                            this::showAgentRun, "limit", "50"));
-                    button("已配置技能", () -> showRelated(selected, id, "已配置技能", path + "/skills", "skills",
-                            skill -> text(brief(get(skill, "name"), get(skill, "description")))));
+                    primaryButton("编辑智能体", () -> editAgent(row, ""));
+                    heading("相关内容");
+                    row("更换运行时", "", () -> chooseRuntime(runtime -> rebindAgent(id, runtime)));
+                    row("近期运行", "", () -> navigate(() -> showRelated(selected, id, "近期运行",
+                            path + "/tasks", "tasks", this::showAgentRun, "limit", "50")));
+                    row("已配置技能", "", () -> navigate(() -> showRelated(selected, id, "已配置技能",
+                            path + "/skills", "skills", skill -> row(get(skill, "name"), get(skill, "description"), null))));
                     break;
                 case RUNTIMES:
                     field("执行位置", status(get(row, "runtime_mode")));
@@ -158,24 +182,27 @@ public final class ManageActivity extends BaseActivity {
                     String cap = get(row, "max_concurrent_tasks");
                     field("并发上限", cap.isEmpty() ? "不限" : cap);
                     field("可用范围", status(get(row, "visibility")));
-                    button("编辑显示名称与并发", () -> editRuntime(row));
+                    primaryButton("编辑显示名称与并发", () -> editRuntime(row));
                     break;
                 case PROJECTS:
                     field("开始日期", get(row, "start_date"));
                     field("截止日期", get(row, "due_date"));
                     field("可见范围", status(get(row, "visibility")));
                     if (row.has("issue_count")) field("任务数量", get(row, "issue_count"));
-                    button("查看项目任务", () -> startActivity(workspaceScreen(IssueListActivity.class).putExtra("project_id", id)));
-                    button("编辑项目", () -> editProject(row));
-                    button("项目资源", () -> showRelated(selected, id, "项目资源", path + "/resources", "resources", this::showResource));
+                    primaryButton("查看项目任务", () -> startActivity(workspaceScreen(IssueListActivity.class).putExtra("project_id", id)));
+                    heading("项目管理");
+                    row("编辑项目", "", () -> editProject(row));
+                    row("项目资源", "", () -> navigate(() -> showRelated(selected, id, "项目资源",
+                            path + "/resources", "resources", this::showResource)));
                     if ("private".equals(get(row, "visibility"))) {
-                        button("项目成员", () -> showRelated(selected, id, "项目成员", path + "/members", "members",
-                                member -> text(brief(displayName(Section.MEMBERS, member), status(get(member, "workspace_role"))))));
+                        row("项目成员", "", () -> navigate(() -> showRelated(selected, id, "项目成员",
+                                path + "/members", "members", member -> row(displayName(Section.MEMBERS, member),
+                                        status(get(member, "workspace_role")), null))));
                     }
                     break;
                 case SQUADS:
                     field("小队指令", get(row, "instructions"));
-                    button("小队成员", () -> showSquadMembers(id));
+                    primaryButton("小队成员", () -> navigate(() -> showSquadMembers(id)));
                     break;
                 case SKILLS:
                     field("更新时间", date(row, "updated_at"));
@@ -184,8 +211,8 @@ public final class ManageActivity extends BaseActivity {
                 case AUTOPILOTS:
                     field("执行方式", status(get(row, "execution_mode")));
                     field("上次运行", date(row, "last_run_at"));
-                    button("历史运行", () -> showRelated(selected, id, "历史运行", path + "/runs", "runs",
-                            this::showAutopilotRun, "limit", "50"));
+                    primaryButton("历史运行", () -> navigate(() -> showRelated(selected, id, "历史运行",
+                            path + "/runs", "runs", this::showAutopilotRun, "limit", "50")));
                     break;
                 case WORKFLOWS:
                     JSONArray steps = row.optJSONArray("steps");
@@ -199,7 +226,20 @@ public final class ManageActivity extends BaseActivity {
                 case MEMBERS:
                     break;
             }
-        });
+        }, failure -> displayFailure(status, "无法载入详情", () -> showDetail(selected, id), failure));
+    }
+
+    private TextView loadingText(String message) {
+        TextView status = label(message, 14, R.color.muted);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        body.addView(status);
+        return status;
+    }
+
+    private void displayFailure(TextView status, String title, Runnable retry, Throwable failure) {
+        body.removeView(status);
+        statePanel(title, "", "重试", retry);
+        error(failure);
     }
 
     private JSONObject fetchDetail(Section selected, String id) throws Exception {
@@ -217,8 +257,13 @@ public final class ManageActivity extends BaseActivity {
     private void showRelated(Section parent, String id, String title, String path, String key,
                              Consumer<JSONObject> draw, String... query) {
         openPage(title, () -> showDetail(parent, id));
-        button("刷新", () -> showRelated(parent, id, title, path, key, draw, query));
-        run(() -> requestList(path, key, query), rows -> showRows(rows, draw));
+        Runnable retry = () -> showRelated(parent, id, title, path, key, draw, query);
+        toolbarAction("刷新", retry);
+        TextView status = loadingText("正在载入…");
+        run(() -> requestList(path, key, query), rows -> {
+            body.removeView(status);
+            showRows(rows, draw);
+        }, failure -> displayFailure(status, "暂时无法载入", retry, failure));
     }
 
     private void showSquadMembers(String id) {
@@ -245,10 +290,11 @@ public final class ManageActivity extends BaseActivity {
 
     private void showAgentRun(JSONObject task) {
         String title = first(get(task, "issue_title"), get(task, "thread_name"), "智能体运行");
-        String name = brief(title, brief(status(get(task, "status")), date(task, "created_at")));
+        String detail = brief(status(get(task, "status")), date(task, "created_at"));
         String id = get(task, "id");
-        if (id.isEmpty() || task.optBoolean("restricted")) text(name);
-        else button(name, () -> startActivity(workspaceScreen(RunActivity.class).putExtra("task_id", id)));
+        Runnable open = id.isEmpty() || task.optBoolean("restricted") ? null
+                : () -> startActivity(workspaceScreen(RunActivity.class).putExtra("task_id", id));
+        row(title, detail, open);
     }
 
     private void showAutopilotRun(JSONObject row) {
@@ -405,7 +451,7 @@ public final class ManageActivity extends BaseActivity {
     }
 
     private void showRows(JSONArray rows, Consumer<JSONObject> draw) {
-        if (rows.length() == 0) text("暂无记录");
+        if (rows.length() == 0) statePanel("暂无记录", "", null, null);
         for (int i = 0; i < rows.length(); i++) {
             JSONObject row = rows.optJSONObject(i);
             if (row != null) draw.accept(row);
@@ -578,6 +624,7 @@ public final class ManageActivity extends BaseActivity {
             input.setInputType(InputType.TYPE_CLASS_TEXT | (multiline ? InputType.TYPE_TEXT_FLAG_MULTI_LINE : 0));
             input.setMaxLines(multiline ? 7 : 1);
             input.setText(initial);
+            styleField(input);
             fields.addView(input);
             return input;
         }
@@ -585,6 +632,7 @@ public final class ManageActivity extends BaseActivity {
         Spinner choice(String label, String[] values, String initial) {
             Spinner spinner = new Spinner(ManageActivity.this);
             spinner.setId(View.generateViewId());
+            spinner.setMinimumHeight(dp(48));
             label(label, spinner);
             List<String> labels = new ArrayList<>();
             for (String value : values) labels.add(status(value));
@@ -598,8 +646,8 @@ public final class ManageActivity extends BaseActivity {
         }
 
         private void label(String title, View control) {
-            TextView label = new TextView(ManageActivity.this);
-            label.setText(title);
+            TextView label = ManageActivity.this.label(title, 14, R.color.ink);
+            label.setPadding(0, dp(12), 0, dp(4));
             label.setLabelFor(control.getId());
             fields.addView(label);
         }

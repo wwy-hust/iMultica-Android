@@ -38,6 +38,7 @@ public final class IssueListActivity extends BaseActivity {
     private String project;
     private String projectTitle;
     private EditText search;
+    private JSONObject lastResult;
     private int restoreScroll = -1;
     private ConversationDrafts localDrafts;
     private final Map<String, TextView> draftMarkers = new LinkedHashMap<>();
@@ -87,6 +88,11 @@ public final class IssueListActivity extends BaseActivity {
     }
 
     private void load() {
+        load(null);
+    }
+
+    private void load(JSONObject fallback) {
+        lastResult = null;
         draftMarkers.clear();
         if (search != null) searchDraft = search.getText().toString();
         page(project == null ? "任务" : "项目任务");
@@ -111,7 +117,14 @@ public final class IssueListActivity extends BaseActivity {
         int activeOffset = offset;
         boolean assignedToMe = mine;
         boolean byActivity = recentFirst;
-        run(() -> fetch(activeQuery, activeStatus, activeOffset, assignedToMe, byActivity), this::results, this::failed);
+        TextView loading = statusMessage("正在载入任务…");
+        run(() -> fetch(activeQuery, activeStatus, activeOffset, assignedToMe, byActivity), result -> {
+            body.removeView(loading);
+            results(result);
+        }, failure -> {
+            body.removeView(loading);
+            failed(failure, fallback);
+        });
     }
 
     private void createIssue() {
@@ -122,7 +135,9 @@ public final class IssueListActivity extends BaseActivity {
 
     private void searchBar() {
         LinearLayout controls = new LinearLayout(this);
-        search = field("搜索任务标题或编号", searchDraft, false);
+        android.content.res.Configuration configuration = getResources().getConfiguration();
+        boolean stacked = configuration.screenWidthDp <= 360 || configuration.fontScale >= 1.25f;
+        search = field(stacked ? "搜标题或编号" : "搜索任务标题或编号", searchDraft, false);
         search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         search.setOnEditorActionListener((view, action, event) -> {
             if (action == EditorInfo.IME_ACTION_SEARCH || event != null
@@ -133,23 +148,18 @@ public final class IssueListActivity extends BaseActivity {
             return false;
         });
         body.removeView(search);
-        search.setMinHeight(dp(48));
-        search.setPadding(dp(10), dp(6), dp(8), dp(6));
-        search.setBackground(shape(R.color.surface, R.color.line, 12));
         controls.addView(search, new LinearLayout.LayoutParams(0, -2, 1));
         addQuietButton(controls, "搜索", this::submitSearch);
         Button create = actionButton("新建任务", true, this::createIssue);
         create.setPadding(dp(9), dp(8), dp(9), dp(8));
-        boolean stacked = getResources().getConfiguration().fontScale >= 1.35f;
         if (!stacked) controls.addView(create, new LinearLayout.LayoutParams(-2, -2));
         controls.setGravity(Gravity.CENTER_VERTICAL);
-        if (!stacked) toolbarAction("选项", this::showMore);
+        toolbarOverflow("任务选项", this::showMore);
         body.addView(controls, new LinearLayout.LayoutParams(-1, -2));
         if (stacked) {
-            LinearLayout actions = new LinearLayout(this);
-            actions.addView(create, new LinearLayout.LayoutParams(0, -2, 1));
-            addQuietButton(actions, "任务选项", this::showMore);
-            body.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+            LinearLayout.LayoutParams below = new LinearLayout.LayoutParams(-1, -2);
+            below.topMargin = dp(8);
+            body.addView(create, below);
         }
     }
 
@@ -163,42 +173,59 @@ public final class IssueListActivity extends BaseActivity {
     }
 
     private void showStatusChips() {
-        HorizontalScrollView rail = new HorizontalScrollView(this);
-        rail.setHorizontalScrollBarEnabled(false);
-        LinearLayout chips = new LinearLayout(this);
-        rail.addView(chips);
-        Button allChip = addQuietButton(chips, "全部任务", () -> {
-            mine = false;
-            selectStatus("", "");
-        });
-        markSelected(allChip, "全部任务", status.isEmpty() && !mine);
-        statusChip(chips, "in_progress", "进行中");
-        statusChip(chips, "in_review", "待审核");
-        Button mineChip = addQuietButton(chips, "指派给我", () -> {
+        android.content.res.Configuration configuration = getResources().getConfiguration();
+        boolean stacked = configuration.screenWidthDp <= 320 || configuration.fontScale >= 1.45f;
+        LinearLayout first = new LinearLayout(this);
+        LinearLayout second = stacked ? new LinearLayout(this) : first;
+        LinearLayout compact = new LinearLayout(this);
+        compact.setOrientation(LinearLayout.VERTICAL);
+        Button allChip = addQuietButton(first, "全部任务", this::clearFilters);
+        setFilterSelected(allChip, status.isEmpty() && !mine);
+        statusChip(first, "in_progress", "进行中");
+        statusChip(second, "in_review", "待审核");
+        Button mineChip = addQuietButton(second, "指派给我", () -> {
             mine = !mine;
             offset = 0;
             restoreScroll = -1;
             load();
         });
-        markSelected(mineChip, "指派给我", mine);
-        if (!status.isEmpty() && !"in_progress".equals(status) && !"in_review".equals(status)) {
-            statusChip(chips, status, statusName.isEmpty() ? status : statusName);
+        setFilterSelected(mineChip, mine);
+        if (stacked) {
+            addFilterRow(compact, first);
+            addFilterRow(compact, second);
         }
-        body.addView(rail, new LinearLayout.LayoutParams(-1, -2));
+        if (!status.isEmpty() && !"in_progress".equals(status) && !"in_review".equals(status)) {
+            statusChip(stacked ? compact : first, status, statusName.isEmpty() ? status : statusName);
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(4);
+        params.bottomMargin = dp(8);
+        if (stacked) {
+            body.addView(compact, params);
+        } else {
+            HorizontalScrollView rail = new HorizontalScrollView(this);
+            rail.setHorizontalScrollBarEnabled(false);
+            rail.addView(first);
+            body.addView(rail, params);
+        }
+    }
+
+    private void addFilterRow(LinearLayout block, LinearLayout row) {
+        for (int index = 0; index < row.getChildCount(); index++) {
+            row.getChildAt(index).setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        block.addView(row, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void statusChip(LinearLayout row, String key, String label) {
         Button chip = addQuietButton(row, label, () -> selectStatus(key, label));
-        markSelected(chip, label, status.equals(key));
+        setFilterSelected(chip, status.equals(key));
     }
 
-    private void markSelected(Button chip, String label, boolean selected) {
-        if (selected) {
-            chip.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-            chip.setBackground(shape(R.color.accent_soft, 0, 14));
-            chip.setSelected(true);
-            chip.setContentDescription(label + "，已选中");
-        }
+    private void clearFilters() {
+        if (!mine && status.isEmpty() && offset == 0) return;
+        mine = false;
+        selectStatus("", "");
     }
 
     private Button addQuietButton(LinearLayout container, String label, Runnable action) {
@@ -210,16 +237,14 @@ public final class IssueListActivity extends BaseActivity {
     private void showMore() {
         String[] labels = query.isEmpty() ? new String[] {"看板", "其他状态", "列表排序", "刷新"}
                 : new String[] {"看板", "刷新"};
-        new AlertDialog.Builder(this).setTitle("任务选项")
-                .setItems(labels, (dialog, which) -> {
-                    if ("看板".equals(labels[which])) {
-                        startActivityForResult(workspaceScreen(BoardActivity.class)
-                                .putExtra("project_id", project).putExtra("project_title", projectTitle), BOARD_RETURN);
-                    } else if ("其他状态".equals(labels[which])) chooseStatus();
-                    else if ("列表排序".equals(labels[which])) chooseSort();
-                    else reloadAtPosition();
-                })
-                .setNegativeButton("关闭", null).show();
+        showActionSheet("任务选项", labels, which -> {
+            if ("看板".equals(labels[which])) {
+                startActivityForResult(workspaceScreen(BoardActivity.class)
+                        .putExtra("project_id", project).putExtra("project_title", projectTitle), BOARD_RETURN);
+            } else if ("其他状态".equals(labels[which])) chooseStatus();
+            else if ("列表排序".equals(labels[which])) chooseSort();
+            else reloadAtPosition();
+        });
     }
 
     private void chooseSort() {
@@ -252,13 +277,16 @@ public final class IssueListActivity extends BaseActivity {
     }
 
     private void results(JSONObject result) {
+        lastResult = result;
         JSONArray issues = result.optJSONArray("issues");
         if (issues.length() == 0) {
-            if (offset > 0) text("已到列表末尾。");
-            else if (!query.isEmpty()) text("没有找到匹配的任务。");
-            else if (mine) text(status.isEmpty() ? "暂无直接指派给你的任务。" : "此状态下暂无直接指派给你的任务。");
-            else if (!status.isEmpty()) text("此状态暂无任务。");
-            else text("这里还没有任务。");
+            if (offset > 0) statusMessage("已到列表末尾。");
+            else if (!query.isEmpty()) statusMessage("没有找到匹配的任务。");
+            else if (mine || !status.isEmpty()) {
+                if (mine) statusMessage(status.isEmpty() ? "暂无直接指派给你的任务。" : "此状态下暂无直接指派给你的任务。");
+                else statusMessage("此状态暂无任务。");
+                addQuietButton(body, "查看全部任务", this::clearFilters);
+            } else statusMessage("这里还没有任务。");
         }
         Map<JSONObject, TextView> pendingOwners = new LinkedHashMap<>();
         for (int index = 0; index < issues.length(); index++) {
@@ -337,11 +365,25 @@ public final class IssueListActivity extends BaseActivity {
         });
     }
 
-    private void failed(Throwable failure) {
-        text("任务加载失败。");
-        addQuietButton(body, "重试", this::load);
-        if (failure instanceof Api.HttpError && ((Api.HttpError) failure).status == 401) {
+    private TextView statusMessage(String message) {
+        TextView statusView = label(message, 14, R.color.muted);
+        statusView.setPadding(dp(12), dp(10), dp(12), dp(10));
+        statusView.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        body.addView(statusView, new LinearLayout.LayoutParams(-1, -2));
+        return statusView;
+    }
+
+    private void failed(Throwable failure, JSONObject fallback) {
+        int statusCode = failure instanceof Api.HttpError ? ((Api.HttpError) failure).status : 0;
+        if (statusCode == 401) {
+            statusMessage("登录已失效，请重新登录。");
             addQuietButton(body, "重新登录", () -> startActivityForResult(new Intent(this, LoginActivity.class), CHANGED));
+        } else if (statusCode == 403 || statusCode == 404) {
+            statusMessage("当前账号无法查看任务列表。");
+        } else {
+            statusMessage(fallback == null ? "任务暂时无法加载。" : "任务暂时无法更新，正在显示上次结果。");
+            addQuietButton(body, "重试", this::reloadAtPosition);
+            if (fallback != null) results(fallback);
         }
     }
 
@@ -353,7 +395,7 @@ public final class IssueListActivity extends BaseActivity {
 
     private void reloadAtPosition() {
         restoreScroll = scroll.getScrollY();
-        load();
+        load(lastResult);
     }
 
     private void chooseStatus() {
@@ -369,9 +411,7 @@ public final class IssueListActivity extends BaseActivity {
                 keys.add(key);
                 names.add(IssueText.statusOption(item));
             }
-            new AlertDialog.Builder(this).setTitle("筛选状态")
-                    .setItems(names.toArray(new String[0]), (dialog, which) -> selectStatus(keys.get(which), names.get(which)))
-                    .setNegativeButton("关闭", null).show();
+            showActionSheet("筛选状态", names.toArray(new String[0]), which -> selectStatus(keys.get(which), names.get(which)));
         });
     }
 

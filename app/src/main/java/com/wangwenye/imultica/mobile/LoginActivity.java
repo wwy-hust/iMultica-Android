@@ -10,6 +10,7 @@ import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import org.json.JSONObject;
@@ -46,6 +47,8 @@ public final class LoginActivity extends BaseActivity {
 
     private TextView status;
     private Button cancel;
+    private Button browserButton;
+    private Button tokenButton;
     private EditText personalToken;
     private BrowserLogin pendingLogin;
     private boolean validating;
@@ -57,29 +60,28 @@ public final class LoginActivity extends BaseActivity {
         loginGeneration = AuthStore.loginGeneration();
         page("登录 iMultica");
         text("在浏览器完成腾讯 iOA 登录和授权后，返回此应用。");
-        button("使用 iOA 登录", this::startBrowserLogin);
+        browserButton = actionButton("使用 iOA 登录", true, this::startBrowserLogin);
+        body.addView(browserButton);
 
-        cancel = new Button(this, null, android.R.attr.borderlessButtonStyle);
-        cancel.setText("取消 iOA 登录");
-        cancel.setAllCaps(false);
-        cancel.setMinHeight(dp(48));
-        cancel.setVisibility(View.GONE);
-        cancel.setOnClickListener(view -> {
+        cancel = quietButton("取消 iOA 登录", () -> {
             cancelBrowserLogin();
             showStatus("已取消 iOA 登录。");
         });
-        body.addView(cancel);
+        cancel.setVisibility(View.GONE);
 
-        status = label("", 15, R.color.ink);
+        status = label("", 14, R.color.ink);
         status.setVisibility(View.GONE);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        status.setPadding(0, dp(8), 0, dp(12));
-        body.addView(status);
+        status.setPadding(dp(12), dp(12), dp(12), dp(12));
+        status.setBackground(shape(R.color.surface, R.color.line, 12));
+        LinearLayout.LayoutParams statusPosition = new LinearLayout.LayoutParams(-1, -2);
+        statusPosition.topMargin = dp(8);
+        body.addView(status, statusPosition);
+        body.addView(cancel);
 
-        text("也可以在 iMultica 网页版的「设置 → API Token」创建个人访问令牌。");
-        personalToken = new EditText(this);
-        personalToken.setHint("个人访问令牌（mul_…）");
-        personalToken.setSingleLine(true);
+        heading("个人访问令牌");
+        text("在 iMultica 网页版的「设置 → API Token」创建令牌。");
+        personalToken = field("个人访问令牌（mul_…）", "", false);
         personalToken.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         personalToken.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         personalToken.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
@@ -90,10 +92,9 @@ public final class LoginActivity extends BaseActivity {
             loginWithPersonalToken();
             return true;
         });
-        body.addView(personalToken);
-        button("使用令牌登录", this::loginWithPersonalToken);
-        body.setFocusableInTouchMode(true);
-        body.requestFocus();
+        tokenButton = actionButton("使用令牌登录", false, this::loginWithPersonalToken);
+        body.addView(tokenButton);
+        focusPage();
     }
 
     @Override
@@ -231,6 +232,9 @@ public final class LoginActivity extends BaseActivity {
     private void showStatus(String message) {
         status.setText(message);
         status.setVisibility(View.VISIBLE);
+        browserButton.setEnabled(!validating && pendingLogin == null);
+        tokenButton.setEnabled(!validating);
+        personalToken.setEnabled(!validating);
     }
 
     private static final class BrowserLogin implements AutoCloseable {

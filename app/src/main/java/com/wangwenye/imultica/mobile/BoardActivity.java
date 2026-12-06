@@ -2,8 +2,12 @@ package com.wangwenye.imultica.mobile;
 
 import android.app.AlertDialog;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.HorizontalScrollView;
@@ -55,10 +59,20 @@ public final class BoardActivity extends BaseActivity {
         horizontal = null;
         columns.clear();
         page(projectTitle == null || projectTitle.isEmpty() ? "任务看板" : projectTitle + "看板");
-        button("刷新", () -> {
+        toolbarAction("刷新", () -> {
             if (!moving) loadBoard();
         });
-        run(() -> array(api.get("/api/issue-statuses"), "statuses"), this::showColumns);
+        TextView loading = label("正在载入看板…", 14, R.color.muted);
+        loading.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        body.addView(loading);
+        run(() -> array(api.get("/api/issue-statuses"), "statuses"), statuses -> {
+            body.removeView(loading);
+            showColumns(statuses);
+        }, failure -> {
+            loading.setText("看板暂时无法载入。");
+            body.addView(quietButton("重试", this::loadBoard));
+            error(failure);
+        });
     }
 
     private void showColumns(JSONArray statuses) {
@@ -85,7 +99,11 @@ public final class BoardActivity extends BaseActivity {
             text("工作区没有可显示的任务状态。");
             return;
         }
-        if (columns.size() > 1) text("左右滑动切换状态列");
+        if (columns.size() > 1) {
+            TextView hint = label("左右滑动切换状态列", 13, R.color.muted);
+            hint.setPadding(0, 0, 0, dp(8));
+            body.addView(hint);
+        }
         body.addView(board, new LinearLayout.LayoutParams(-1, -2));
         board.setOnScrollChangeListener((view, x, y, previousX, previousY) -> loadVisible(board));
         board.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
@@ -153,23 +171,30 @@ public final class BoardActivity extends BaseActivity {
         String identifier = Api.first(issue, "identifier");
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(panelBackground(R.color.surface));
-        card.setPadding(dp(10), dp(5), dp(10), dp(5));
-        Button view = new Button(this, null, android.R.attr.borderlessButtonStyle);
-        view.setAllCaps(false);
-        view.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
-        view.setText(identifier.isEmpty() ? title : identifier + "\n" + title);
-        view.setOnClickListener(ignored -> {
+        card.setBackground(shape(R.color.surface, R.color.line, 12));
+        card.setPadding(dp(4), dp(4), dp(4), 0);
+        Button view = quietButton(title, () -> {
             if (!moving) startActivityForResult(workspaceScreen(IssueDetailActivity.class)
                     .putExtra("issue_id", id), ISSUE_DETAIL);
         });
+        view.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        view.setTextColor(getColor(R.color.ink));
+        view.setTextSize(16);
+        if (!identifier.isEmpty()) {
+            SpannableString heading = new SpannableString(title + "\n" + identifier);
+            int start = title.length() + 1;
+            heading.setSpan(new RelativeSizeSpan(0.8f), start, heading.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            heading.setSpan(new ForegroundColorSpan(getColor(R.color.muted)), start, heading.length(),
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            view.setText(heading);
+        }
         card.addView(view, new LinearLayout.LayoutParams(-1, -2));
-        Button change = new Button(this);
-        change.setAllCaps(false);
-        change.setText("移动任务");
+        Button change = quietButton("移动任务", () -> selectStatus(column, issue, id));
         change.setContentDescription("移动任务 " + identifier + " " + title);
-        change.setOnClickListener(ignored -> selectStatus(column, issue, id));
-        card.addView(change, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(-2, -2);
+        action.gravity = Gravity.END;
+        card.addView(change, action);
         LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(-1, -2);
         spacing.bottomMargin = dp(8);
         card.setLayoutParams(spacing);
@@ -189,10 +214,8 @@ public final class BoardActivity extends BaseActivity {
             Toast.makeText(this, "没有其他可选状态。", Toast.LENGTH_SHORT).show();
             return;
         }
-        new AlertDialog.Builder(this).setTitle("移动到")
-                .setItems(labels.toArray(new String[0]),
-                        (dialog, which) -> confirmMove(source, destinations.get(which), issue, id))
-                .setNegativeButton("取消", null).show();
+        showActionSheet("移动到", labels.toArray(new String[0]),
+                which -> confirmMove(source, destinations.get(which), issue, id));
     }
 
     private void confirmMove(Column source, Column target, JSONObject issue, String id) {
@@ -224,14 +247,6 @@ public final class BoardActivity extends BaseActivity {
         });
     }
 
-    private GradientDrawable panelBackground(int background) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(getColor(background));
-        shape.setCornerRadius(dp(10));
-        shape.setStroke(dp(1), getColor(R.color.line));
-        return shape;
-    }
-
     private static JSONObject object(Object value) {
         if (value instanceof JSONObject) return (JSONObject) value;
         throw new IllegalStateException("服务返回了无法识别的看板数据");
@@ -250,7 +265,7 @@ public final class BoardActivity extends BaseActivity {
         final LinearLayout entries = new LinearLayout(BoardActivity.this);
         final TextView heading;
         final TextView notice = label("", 14, R.color.muted);
-        final Button footer = new Button(BoardActivity.this);
+        final Button footer;
         final Set<String> displayed = new HashSet<>();
         boolean started;
         boolean loading;
@@ -260,16 +275,14 @@ public final class BoardActivity extends BaseActivity {
             this.key = key;
             this.name = name;
             panel.setOrientation(LinearLayout.VERTICAL);
-            panel.setPadding(dp(9), dp(9), dp(9), dp(9));
-            panel.setBackground(panelBackground(R.color.page_background));
+            panel.setPadding(dp(8), dp(8), dp(8), dp(8));
+            panel.setBackground(shape(R.color.page_background, R.color.line, 12));
             heading = label(name, 16, R.color.ink);
             heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             heading.setPadding(dp(2), dp(4), dp(2), dp(10));
             entries.setOrientation(LinearLayout.VERTICAL);
             notice.setVisibility(View.GONE);
-            footer.setAllCaps(false);
-            footer.setText("加载任务");
-            footer.setOnClickListener(view -> loadColumn(this));
+            footer = quietButton("加载任务", () -> loadColumn(this));
             panel.addView(heading);
             panel.addView(entries);
             panel.addView(notice);

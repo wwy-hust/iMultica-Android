@@ -22,10 +22,13 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.view.WindowManager;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -42,6 +45,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -49,6 +53,7 @@ import java.util.UUID;
 public final class ChatActivity extends BaseActivity {
     private static final String SESSIONS = "/api/chat/sessions";
     private static final int PAGE_SIZE = 40;
+    private static final int MAX_RESTORE_PAGES = 6;
     private static final int PICK_ATTACHMENT = 31;
     private static final int SAVE_ATTACHMENT = 32;
     private static final long ROSTER_TTL_MS = 30_000;
@@ -84,12 +89,18 @@ public final class ChatActivity extends BaseActivity {
     private boolean uploading;
     private boolean mutating;
     private boolean listLoading;
+    private boolean fetchingList;
+    private boolean restoringListPosition;
+    private int recentListScroll;
+    private int archivedListScroll;
     private boolean threadLoaded;
     private boolean messagesUnavailable;
     private boolean runUnavailable;
     private boolean renderingMessages;
     private int messageRenderPass;
     private ReadingPosition renderAnchor;
+    private ReadingPosition pendingReadingPosition;
+    private int restorePages;
     private JSONObject deferredTail;
     private boolean readRequestPending;
     private String lastReadMessageId = "";
@@ -101,6 +112,7 @@ public final class ChatActivity extends BaseActivity {
     private String downloadId;
     private EditText input;
     private JSONArray conversations;
+    private LinearLayout listStatus;
     private LinearLayout recent;
     private TextView threadAgent;
     private LinearLayout transcript;
@@ -111,6 +123,7 @@ public final class ChatActivity extends BaseActivity {
     private Button sendButton;
     private Button stopButton;
     private Button latestButton;
+    private boolean compactComposer;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -120,10 +133,15 @@ public final class ChatActivity extends BaseActivity {
             uploadSession = state.getString("uploadSession");
             downloadId = state.getString("downloadId");
             archivedList = state.getBoolean("archivedList");
+            recentListScroll = state.getInt("recent_list_scroll");
+            archivedListScroll = state.getInt("archived_list_scroll");
             String savedSession = state.getString("session");
             if (savedSession != null) {
                 try {
-                    openThread(new JSONObject(savedSession));
+                    String anchorId = state.getString("reading_id", "");
+                    ReadingPosition position = anchorId.isEmpty() ? null
+                            : new ReadingPosition(anchorId, state.getInt("reading_offset"), 0);
+                    openThread(new JSONObject(savedSession), position);
                     return;
                 } catch (org.json.JSONException ignored) {
                     // A stale local snapshot can fall back to the server's conversation list.
@@ -136,11 +154,25 @@ public final class ChatActivity extends BaseActivity {
     @Override
     protected void onSaveInstanceState(Bundle state) {
         flushDraft();
+        rememberListPosition();
         state.putString("draft_scope", draftStore.scopeToken());
         state.putString("uploadSession", uploadSession);
         state.putString("downloadId", downloadId);
         state.putBoolean("archivedList", archivedList);
-        if (session != null) state.putString("session", session.toString());
+        state.putInt("recent_list_scroll", recentListScroll);
+        state.putInt("archived_list_scroll", archivedListScroll);
+        if (session != null) {
+            state.putString("session", session.toString());
+            ReadingPosition position = pendingReadingPosition;
+            if (position == null && threadLoaded) {
+                if (renderingMessages) position = renderAnchor;
+                else if (scroll.canScrollVertically(1)) position = readingPosition();
+            }
+            if (position != null && !position.id.isEmpty()) {
+                state.putString("reading_id", position.id);
+                state.putInt("reading_offset", position.offset);
+            }
+        }
         super.onSaveInstanceState(state);
     }
 
@@ -157,6 +189,8 @@ public final class ChatActivity extends BaseActivity {
                 uploadSession = null;
                 downloadId = null;
                 archivedList = false;
+                recentListScroll = 0;
+                archivedListScroll = 0;
                 draftDirty = false;
                 agents.clear();
                 rosterFetchedAt = -1;
@@ -181,9 +215,12 @@ public final class ChatActivity extends BaseActivity {
     public void onBackPressed() {
         if (session != null) {
             showList();
+            animatePageChange();
         } else if (archivedList) {
+            rememberListPosition();
             archivedList = false;
             showList();
+            animatePageChange();
         } else {
             super.onBackPressed();
         }
@@ -195,105 +232,182 @@ public final class ChatActivity extends BaseActivity {
         session = null;
         input = null;
         listLoading = false;
+        fetchingList = false;
+        restoringListPosition = true;
         pendingAgentPicker = false;
         conversations = null;
-        int requestScreen = ++screen;
+        ++screen;
         if (archivedList) page("已归档对话", true);
         else {
             page("对话");
             primaryButton("新对话", () -> loadAgents(true));
         }
-        addSectionHeader(archivedList ? "归档记录" : "最近对话", this::showListOptions);
+        toolbarOverflow("对话操作", this::showListOptions);
+        listStatus = new LinearLayout(this);
+        listStatus.setOrientation(LinearLayout.VERTICAL);
+        listStatus.setPadding(dp(12), dp(8), dp(12), dp(8));
+        listStatus.setBackground(shape(R.color.surface, R.color.line, 12));
+        listStatus.setVisibility(View.GONE);
+        LinearLayout.LayoutParams statusSize = new LinearLayout.LayoutParams(-1, -2);
+        statusSize.topMargin = dp(8);
+        statusSize.bottomMargin = dp(8);
+        body.addView(listStatus, statusSize);
         recent = new LinearLayout(this);
         recent.setOrientation(LinearLayout.VERTICAL);
         body.addView(recent, new LinearLayout.LayoutParams(-1, -2));
         if (!archivedList && isWorkspaceRoot()) workspaceNavigation("chat");
-        TextView status = label(recent, "正在加载对话…");
-        String workspace = workspaceId();
-        if (workspace == null || workspace.isEmpty()) {
-            status.setText("请先选择工作区");
-            return;
-        }
-        run(() -> Api.array(api.get(SESSIONS, "workspace_id", workspace, "status", "all"), "sessions"),
-                data -> {
-                    if (screen != requestScreen) return;
-                    conversations = data;
-                    renderConversations();
-                }, failure -> {
-                    if (screen != requestScreen) return;
-                    status.setText("暂时无法加载对话");
-                    recent.addView(quietButton("重试", this::showList));
-                    if (failure instanceof Api.HttpError && ((Api.HttpError) failure).status == 401) error(failure);
-                });
+        refreshConversations();
         loadAgents(false);
     }
 
-    private void addSectionHeader(String title, Runnable options) {
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView heading = label(title, 17, R.color.ink);
-        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
-        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(quietButton("更多操作", options));
-        body.addView(header, new LinearLayout.LayoutParams(-1, -2));
+    private void refreshConversations() {
+        if (fetchingList) return;
+        String workspace = workspaceId();
+        if (workspace.isEmpty()) {
+            showListStatus("请先选择工作区", false);
+            return;
+        }
+        fetchingList = true;
+        if (conversations == null) showListStatus("正在加载对话…", false);
+        int requestScreen = screen;
+        run(() -> Api.array(api.get(SESSIONS, "workspace_id", workspace, "status", "all"), "sessions"),
+                data -> {
+                    if (screen != requestScreen) return;
+                    fetchingList = false;
+                    rememberListPosition();
+                    conversations = data;
+                    showListStatus("", false);
+                    renderConversations();
+                }, failure -> {
+                    if (screen != requestScreen) return;
+                    fetchingList = false;
+                    int code = failure instanceof Api.HttpError ? ((Api.HttpError) failure).status : 0;
+                    if (code == 401 || code == 403) {
+                        conversations = null;
+                        recent.removeAllViews();
+                        showListStatus(code == 401 ? "登录已失效" : "当前账号无法访问这些对话", true);
+                        if (code == 401) error(failure);
+                    } else {
+                        showListStatus(conversations == null ? "暂时无法加载对话"
+                                : "对话暂时无法更新，正在显示上次结果", true);
+                    }
+                });
+    }
+
+    private void showListStatus(String message, boolean retry) {
+        listStatus.removeAllViews();
+        listStatus.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+        if (message.isEmpty()) return;
+        TextView status = label(message, 14, R.color.muted);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        listStatus.addView(status);
+        if (retry) action(listStatus, "重试", this::refreshConversations);
+    }
+
+    private void rememberListPosition() {
+        if (session != null || conversations == null || recent == null || restoringListPosition) return;
+        if (archivedList) archivedListScroll = scroll.getScrollY();
+        else recentListScroll = scroll.getScrollY();
     }
 
     private void showListOptions() {
         String archiveAction = archivedList ? "返回最近对话" : "已归档对话";
-        new AlertDialog.Builder(this).setTitle("对话操作").setItems(new String[]{archiveAction, "刷新对话"},
-                (dialog, selected) -> {
-                    if (selected == 0) archivedList = !archivedList;
-                    else rosterFetchedAt = -1;
-                    showList();
-                }).show();
+        showActionSheet("对话操作", new String[]{archiveAction, "刷新对话"}, selected -> {
+            if (selected == 0) {
+                rememberListPosition();
+                archivedList = !archivedList;
+                showList();
+                animatePageChange();
+            } else {
+                rosterFetchedAt = -1;
+                refreshConversations();
+                loadAgents(false);
+            }
+        });
     }
 
     private void renderConversations() {
         if (conversations == null) return;
         recent.removeAllViews();
+        List<JSONObject> pinned = new ArrayList<>();
+        List<JSONObject> unpinned = new ArrayList<>();
         for (int i = 0; i < conversations.length(); i++) {
             JSONObject item = conversations.optJSONObject(i);
-            if (item == null || value(item, "id").isEmpty()) continue;
-            if (archivedList == "archived".equals(value(item, "status"))) addConversationCard(item);
+            if (item == null || value(item, "id").isEmpty()
+                    || archivedList != "archived".equals(value(item, "status"))) continue;
+            if (!archivedList && item.optBoolean("pinned")) pinned.add(item);
+            else unpinned.add(item);
         }
-        if (recent.getChildCount() == 0) label(recent, archivedList ? "没有已归档的对话" : "还没有对话");
+        addConversationGroup("置顶", pinned);
+        addConversationGroup(archivedList ? "" : "最近对话", unpinned);
+        if (recent.getChildCount() == 0) {
+            TextView status = label(archivedList ? "没有已归档的对话" : "还没有对话", 15, R.color.muted);
+            status.setPadding(dp(12), dp(14), dp(12), dp(14));
+            status.setBackground(shape(R.color.surface, R.color.line, 12));
+            recent.addView(status, new LinearLayout.LayoutParams(-1, -2));
+        }
+        int savedScroll = archivedList ? archivedListScroll : recentListScroll;
+        ScrollView list = scroll;
+        list.post(() -> {
+            if (scroll != list || session != null) return;
+            list.scrollTo(0, savedScroll);
+            restoringListPosition = false;
+        });
     }
 
-    private void addConversationCard(JSONObject item) {
-        LinearLayout card = card(recent, false);
+    private void addConversationGroup(String title, List<JSONObject> sessions) {
+        if (sessions.isEmpty()) return;
+        if (!title.isEmpty()) {
+            TextView heading = label(title, 17, R.color.ink);
+            heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            heading.setPadding(0, dp(12), 0, dp(8));
+            if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+            recent.addView(heading, new LinearLayout.LayoutParams(-1, -2));
+        }
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setBackground(shape(R.color.surface, R.color.line, 12));
+        rows.setClipToOutline(true);
+        for (JSONObject item : sessions) {
+            if (rows.getChildCount() > 0) {
+                View divider = new View(this);
+                divider.setBackgroundColor(getColor(R.color.line));
+                rows.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+            }
+            addConversationRow(rows, item);
+        }
+        recent.addView(rows, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void addConversationRow(LinearLayout parent, JSONObject item) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(12), dp(12), dp(12), dp(12));
         TypedValue ripple = new TypedValue();
         if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true) && ripple.resourceId != 0) {
             card.setForeground(getDrawable(ripple.resourceId));
         }
         card.setFocusable(true);
         card.setOnClickListener(view -> openThread(item));
-        LinearLayout headline = new LinearLayout(this);
-        headline.setGravity(Gravity.CENTER_VERTICAL);
-        TextView name = singleLine(title(item), 16, R.color.ink);
+        TextView name = limitedText(title(item), 16, R.color.ink, 2);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        headline.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-        String state = item.optBoolean("pinned") ? "置顶" : "";
-        if (item.optBoolean("has_unread")) state = join(state, "未读");
+        card.addView(name);
+        String state = item.optBoolean("has_unread") ? "未读" : "";
         if (hasDraft(value(item, "id"))) state = join(state, "草稿");
-        if (!state.isEmpty()) {
-            TextView marker = singleLine(state, 12, R.color.muted);
-            marker.setPadding(dp(8), 0, 0, 0);
-            headline.addView(marker);
-        }
-        card.addView(headline, new LinearLayout.LayoutParams(-1, -2));
+        if (!state.isEmpty()) card.addView(label(state, 12, R.color.accent));
         JSONObject last = item.optJSONObject("last_message");
         String time = Api.first(last, "created_at");
         if (time.isEmpty()) time = value(item, "updated_at");
         String subtitle = join(agentName(item), IssueText.date(time));
-        if (!subtitle.isEmpty()) card.addView(singleLine(subtitle, 13, R.color.muted));
+        if (!subtitle.isEmpty()) card.addView(limitedText(subtitle, 13, R.color.muted, 2));
         String preview = value(last, "content");
         if (!preview.isEmpty()) {
             if ("user".equals(value(last, "role"))) preview = "你 · " + preview;
-            TextView excerpt = singleLine(preview, 14, R.color.muted);
-            excerpt.setPadding(0, dp(4), 0, 0);
+            TextView excerpt = limitedText(preview, 14, R.color.ink, 2);
+            excerpt.setPadding(0, dp(3), 0, 0);
             card.addView(excerpt);
         }
+        parent.addView(card, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void loadAgents(boolean showPicker) {
@@ -320,7 +434,10 @@ public final class ChatActivity extends BaseActivity {
                     agents.put(summary.id, summary);
                 }
             }
-            if (session == null) renderConversations();
+            if (session == null) {
+                rememberListPosition();
+                renderConversations();
+            }
             else {
                 updateThreadAgent();
                 if (threadLoaded) renderMessages(false);
@@ -342,19 +459,60 @@ public final class ChatActivity extends BaseActivity {
     private void showAgentPicker() {
         List<AgentSummary> selectable = new ArrayList<>();
         for (AgentSummary agent : agents.values()) if (!agent.archived) selectable.add(agent);
-        selectable.sort(Comparator.comparingInt(agent -> agent.order));
+        selectable.sort(Comparator.comparingInt((AgentSummary agent) -> agent.order)
+                .thenComparing(agent -> agent.name, String.CASE_INSENSITIVE_ORDER));
         AlertDialog.Builder chooser = new AlertDialog.Builder(this).setTitle("选择智能体");
         if (selectable.isEmpty()) {
-            chooser.setMessage("当前工作区没有可选的智能体").setPositiveButton("关闭", null);
-        } else {
-            String[] labels = new String[selectable.size()];
-            for (int i = 0; i < labels.length; i++) {
-                AgentSummary agent = selectable.get(i);
-                labels[i] = agent.details.isEmpty() ? agent.name : agent.name + "\n" + agent.details;
-            }
-            chooser.setItems(labels, (dialog, index) -> createSession(selectable.get(index).id));
+            chooser.setMessage("当前工作区没有可选的智能体").setPositiveButton("关闭", null).show();
+            return;
         }
-        chooser.show();
+        LinearLayout picker = new LinearLayout(this);
+        picker.setOrientation(LinearLayout.VERTICAL);
+        picker.setPadding(dp(16), dp(8), dp(16), 0);
+        picker.setFocusableInTouchMode(true);
+        EditText search = new EditText(this);
+        search.setHint("按名称搜索");
+        search.setSingleLine(true);
+        styleField(search);
+        picker.addView(search, new LinearLayout.LayoutParams(-1, -2));
+        ListView choices = new ListView(this);
+        TextView empty = label("没有匹配的智能体", 14, R.color.muted);
+        empty.setPadding(0, dp(12), 0, dp(12));
+        picker.addView(empty);
+        choices.setEmptyView(empty);
+        int resultsHeight = Math.min(dp(300), getResources().getDisplayMetrics().heightPixels / 3);
+        picker.addView(choices, new LinearLayout.LayoutParams(-1, resultsHeight));
+        List<AgentSummary> matching = new ArrayList<>(selectable);
+        ArrayAdapter<String> rendered = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1);
+        for (AgentSummary agent : matching) rendered.add(agent.name + "\n" + agent.details);
+        choices.setAdapter(rendered);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable text) {
+                String searchText = text.toString().trim().toLowerCase(Locale.getDefault());
+                matching.clear();
+                rendered.setNotifyOnChange(false);
+                rendered.clear();
+                for (AgentSummary agent : selectable) {
+                    if (!agent.name.toLowerCase(Locale.getDefault()).contains(searchText)) continue;
+                    matching.add(agent);
+                    rendered.add(agent.name + "\n" + agent.details);
+                }
+                rendered.notifyDataSetChanged();
+            }
+        });
+        AlertDialog dialog = chooser.setView(picker).setNegativeButton("返回", null).create();
+        choices.setOnItemClickListener((list, row, index, id) -> {
+            dialog.dismiss();
+            createSession(matching.get(index).id);
+        });
+        picker.requestFocus();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        dialog.show();
     }
 
     private void createSession(String agentId) {
@@ -374,7 +532,13 @@ public final class ChatActivity extends BaseActivity {
     }
 
     private void openThread(JSONObject item) {
+        openThread(item, null);
+        animatePageChange();
+    }
+
+    private void openThread(JSONObject item, ReadingPosition position) {
         flushDraft();
+        rememberListPosition();
         handler.removeCallbacks(poll);
         session = item;
         pendingAgentPicker = false;
@@ -393,6 +557,8 @@ public final class ChatActivity extends BaseActivity {
         runUnavailable = false;
         renderingMessages = false;
         renderAnchor = null;
+        pendingReadingPosition = position;
+        restorePages = 0;
         deferredTail = null;
         readRequestPending = false;
         lastReadMessageId = "";
@@ -403,17 +569,13 @@ public final class ChatActivity extends BaseActivity {
         latest = new JSONArray();
         pending = new JSONObject();
         page(title(item), true);
-        LinearLayout context = new LinearLayout(this);
-        context.setGravity(Gravity.CENTER_VERTICAL);
-        threadAgent = singleLine("", 14, R.color.muted);
-        context.addView(threadAgent, new LinearLayout.LayoutParams(0, -2, 1));
-        context.addView(quietButton("更多操作", this::showOptions));
-        body.addView(context, new LinearLayout.LayoutParams(-1, -2));
+        toolbarOverflow("对话设置", this::showOptions);
+        threadAgent = toolbarSubtitle();
         updateThreadAgent();
         transcript = new LinearLayout(this);
         transcript.setOrientation(LinearLayout.VERTICAL);
         body.addView(transcript);
-        label(transcript, "正在加载消息…");
+        label(transcript, position == null ? "正在加载消息…" : "正在恢复阅读位置…");
         buildComposer();
         scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> updateReadingPosition());
         focusPage();
@@ -434,10 +596,11 @@ public final class ChatActivity extends BaseActivity {
     }
 
     private void buildComposer() {
+        compactComposer = false;
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.VERTICAL);
         footer.setBackgroundColor(getColor(R.color.surface));
-        footer.setPadding(dp(12), dp(5), dp(12), dp(8));
+        footer.setPadding(dp(12), dp(6), dp(12), dp(8));
         dock(footer);
         LinearLayout controls = new LinearLayout(this);
         controls.setGravity(Gravity.CENTER_VERTICAL);
@@ -446,6 +609,7 @@ public final class ChatActivity extends BaseActivity {
         activityStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         controls.addView(activityStatus, new LinearLayout.LayoutParams(0, -2, 1));
         stopButton = quietButton("停止", this::confirmStop);
+        stopButton.setContentDescription("停止本次执行");
         controls.addView(stopButton);
         footer.addView(controls, new LinearLayout.LayoutParams(-1, -2));
         latestButton = quietButton("最新消息", this::jumpToLatest);
@@ -461,13 +625,16 @@ public final class ChatActivity extends BaseActivity {
         footer.addView(attachmentsScroll);
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.BOTTOM);
-        footer.addView(row);
+        row.setBaselineAligned(false);
+        footer.addView(row, new LinearLayout.LayoutParams(-1, -2));
         input = new EditText(this);
         input.setHint("输入消息");
         input.setTextSize(16);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        input.setMaxLines(5);
+        styleField(input);
+        input.setMinHeight(dp(48));
+        input.setMaxLines(4);
         input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(24000)});
         JSONObject restored = restoreDraft(sessionId());
         input.setText(value(restored, "text"));
@@ -480,13 +647,32 @@ public final class ChatActivity extends BaseActivity {
             }
         });
         attachButton = quietButton("＋", this::chooseAttachment);
+        attachButton.setTextSize(22);
+        attachButton.setPadding(0, 0, 0, 0);
         attachButton.setContentDescription("添加附件");
         row.addView(attachButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
         row.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         sendButton = actionButton("发送", true, this::sendMessage);
-        row.addView(sendButton, new LinearLayout.LayoutParams(-2, dp(48)));
+        LinearLayout.LayoutParams sendLayout = new LinearLayout.LayoutParams(-2, -2);
+        sendLayout.setMarginStart(dp(8));
+        row.addView(sendButton, sendLayout);
+        View composerHost = (View) footer.getParent();
+        composerHost.addOnLayoutChangeListener((view, left, top, right, bottom,
+                oldLeft, oldTop, oldRight, oldBottom) -> updateComposerExtent(bottom - top));
         renderDraftAttachments();
         updateComposer();
+    }
+
+    private void updateComposerExtent(int height) {
+        if (height <= 0 || session == null) return;
+        boolean largeText = getResources().getConfiguration().fontScale >= 1.3f;
+        boolean compact = height < dp(largeText ? 460 : 330);
+        if (compactComposer == compact) return;
+        compactComposer = compact;
+        input.setMaxLines(compact ? 2 : 4);
+        activityStatus.setMaxLines(compact ? 1 : Integer.MAX_VALUE);
+        activityStatus.setEllipsize(compact ? TextUtils.TruncateAt.END : null);
+        updateLatestButton();
     }
 
     private void refreshThread(boolean manual) {
@@ -632,11 +818,29 @@ public final class ChatActivity extends BaseActivity {
 
     private void schedulePoll() {
         handler.removeCallbacks(poll);
-        if (foreground) handler.postDelayed(poll, value(pending, "task_id").isEmpty() ? 14000 : 4500);
+        if (foreground && pendingReadingPosition == null) {
+            handler.postDelayed(poll, value(pending, "task_id").isEmpty() ? 14000 : 4500);
+        }
     }
 
     private void renderMessages(boolean scrollToEnd) {
-        renderAnchor = scrollToEnd ? null : renderingMessages ? renderAnchor : readingPosition();
+        boolean restoring = pendingReadingPosition != null;
+        if (restoring) {
+            boolean matched = containsMessage(pendingReadingPosition.id);
+            if (!matched && olderCursor != null && restorePages < MAX_RESTORE_PAGES) {
+                if (!loadingOlder) {
+                    restorePages++;
+                    loadOlder();
+                }
+                return;
+            }
+            renderAnchor = matched ? pendingReadingPosition : null;
+            pendingReadingPosition = null;
+            if (!matched) Toast.makeText(this, "原阅读位置暂不可用，已显示最新消息", Toast.LENGTH_SHORT).show();
+            if (!refreshing) schedulePoll();
+        } else {
+            renderAnchor = scrollToEnd ? null : renderingMessages ? renderAnchor : readingPosition();
+        }
         int pass = ++messageRenderPass;
         renderingMessages = true;
         transcript.removeAllViews();
@@ -664,6 +868,16 @@ public final class ChatActivity extends BaseActivity {
             }
         });
         current.invalidate();
+    }
+
+    private boolean containsMessage(String id) {
+        for (JSONObject message : history) {
+            if (id.equals(value(message, "id"))) return true;
+        }
+        for (int i = 0; i < latest.length(); i++) {
+            if (id.equals(value(latest.optJSONObject(i), "id"))) return true;
+        }
+        return false;
     }
 
     private ReadingPosition readingPosition() {
@@ -697,7 +911,7 @@ public final class ChatActivity extends BaseActivity {
     }
 
     private void updateReadingPosition() {
-        if (renderingMessages || !threadLoaded || session == null) return;
+        if (renderingMessages || !threadLoaded || session == null || pendingReadingPosition != null) return;
         if (deferredTail == null && !scroll.canScrollVertically(1)) {
             unseenReplies.clear();
             markLatestRead();
@@ -708,8 +922,12 @@ public final class ChatActivity extends BaseActivity {
     private void updateLatestButton() {
         String label = deferredTail != null ? "有新消息" : unseenReplies.isEmpty() ? "最新消息" : unseenReplies.size() + " 条新回复";
         if (!TextUtils.equals(latestButton.getText(), label)) latestButton.setText(label);
-        latestButton.setVisibility(threadLoaded && (deferredTail != null || scroll.canScrollVertically(1) || !unseenReplies.isEmpty())
-                ? View.VISIBLE : View.GONE);
+        latestButton.setVisibility(!compactComposer && canJumpLatest() ? View.VISIBLE : View.GONE);
+    }
+
+    private boolean canJumpLatest() {
+        return threadLoaded && pendingReadingPosition == null
+                && (deferredTail != null || scroll.canScrollVertically(1) || !unseenReplies.isEmpty());
     }
 
     private void markLatestRead() {
@@ -735,25 +953,35 @@ public final class ChatActivity extends BaseActivity {
         if (!messageId.isEmpty()) messageRows.put(messageId, bubble);
         LinearLayout line = new LinearLayout(this);
         line.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = singleLine(author, 13, R.color.ink);
+        line.setBaselineAligned(false);
+        boolean stackMetadata = getResources().getConfiguration().screenWidthDp < 400
+                && getResources().getConfiguration().fontScale >= 1.4f;
+        if (stackMetadata) line.setOrientation(LinearLayout.VERTICAL);
+        TextView title = limitedText(author, 13, R.color.ink, 2);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        line.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        line.addView(title, stackMetadata ? new LinearLayout.LayoutParams(-1, -2)
+                : new LinearLayout.LayoutParams(0, -2, 1));
         String when = IssueText.date(value(message, "created_at"));
-        if (!when.isEmpty()) line.addView(singleLine(when, 12, R.color.muted));
+        if (!when.isEmpty()) {
+            TextView time = singleLine(when, 12, R.color.muted);
+            if (!stackMetadata) time.setPadding(dp(8), 0, 0, 0);
+            line.addView(time);
+        }
         bubble.addView(line, new LinearLayout.LayoutParams(-1, -2));
-        String content = value(message, "content");
-        if (!content.isEmpty()) {
+        JSONArray attachments = message.optJSONArray("attachments");
+        MessageImages.Content media = messageImages().parse(value(message, "content"), attachments);
+        if (!media.text.toString().trim().isEmpty()) {
             TextView messageBody = label(bubble, "");
-            messageBody.setText(IssueMarkdown.render(content, getColor(R.color.page_background)));
+            messageBody.setText(media.text);
             messageBody.setTextIsSelectable(true);
         }
         String failure = value(message, "failure_reason");
         if (!failure.isEmpty()) label(bubble, "执行失败 · " + failure);
-        JSONArray attachments = message.optJSONArray("attachments");
+        messageImages().append(bubble, media, (id, filename) -> saveAttachment(id, filename, ""));
         if (attachments != null) {
             for (int i = 0; i < attachments.length(); i++) {
                 JSONObject attachment = attachments.optJSONObject(i);
-                if (attachment != null && !value(attachment, "id").isEmpty()) {
+                if (attachment != null && !media.hasPreview(attachment) && !value(attachment, "id").isEmpty()) {
                     action(bubble, "下载 · " + value(attachment, "filename"),
                             () -> downloadAttachment(attachment));
                 }
@@ -782,7 +1010,10 @@ public final class ChatActivity extends BaseActivity {
                         "workspace_id", workspace)), result -> {
             if (screen != requestScreen) return;
             loadingOlder = false;
-            if (olderCursor != cursor) return;
+            if (olderCursor != cursor) {
+                if (pendingReadingPosition != null) renderMessages(false);
+                return;
+            }
             JSONArray messages = Api.array(result, "messages");
             List<JSONObject> page = new ArrayList<>();
             for (int i = 0; i < messages.length(); i++) {
@@ -795,7 +1026,12 @@ public final class ChatActivity extends BaseActivity {
         }, failure -> {
             if (screen != requestScreen) return;
             loadingOlder = false;
-            error(failure);
+            if (pendingReadingPosition == null) {
+                error(failure);
+            } else {
+                restorePages = MAX_RESTORE_PAGES;
+                renderMessages(false);
+            }
         });
     }
 
@@ -915,9 +1151,14 @@ public final class ChatActivity extends BaseActivity {
         if (session == null || mutating) return;
         boolean pinned = session.optBoolean("pinned");
         boolean archived = archived();
-        new AlertDialog.Builder(this).setTitle("对话设置").setItems(new String[]{
-                "重命名", pinned ? "取消置顶" : "置顶", archived ? "取消归档" : "归档", "项目上下文", "刷新消息"
-        }, (dialog, which) -> {
+        List<String> actions = new ArrayList<>();
+        actions.add("重命名");
+        actions.add(pinned ? "取消置顶" : "置顶");
+        actions.add(archived ? "取消归档" : "归档");
+        actions.add("项目上下文");
+        actions.add("刷新消息");
+        if (canJumpLatest()) actions.add(latestButton.getText().toString());
+        showActionSheet("对话设置", actions.toArray(new String[0]), which -> {
             switch (which) {
                 case 0:
                     renameSession();
@@ -935,8 +1176,11 @@ public final class ChatActivity extends BaseActivity {
                 case 4:
                     refreshThread(true);
                     break;
+                case 5:
+                    jumpToLatest();
+                    break;
             }
-        }).show();
+        });
     }
 
     private void confirmArchive() {
@@ -1012,9 +1256,12 @@ public final class ChatActivity extends BaseActivity {
     }
 
     private void downloadAttachment(JSONObject attachment) {
-        downloadId = value(attachment, "id");
-        String filename = value(attachment, "filename").replace('/', '_').replace('\\', '_');
-        String mime = value(attachment, "content_type");
+        saveAttachment(value(attachment, "id"), value(attachment, "filename"), value(attachment, "content_type"));
+    }
+
+    private void saveAttachment(String id, String name, String mime) {
+        downloadId = id;
+        String filename = name.replace('/', '_').replace('\\', '_');
         if (!mime.matches("[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+")) mime = "application/octet-stream";
         Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(mime).putExtra(Intent.EXTRA_TITLE, filename.isEmpty() ? "附件" : filename);
@@ -1313,6 +1560,13 @@ public final class ChatActivity extends BaseActivity {
         return view;
     }
 
+    private TextView limitedText(String text, int size, int color, int maxLines) {
+        TextView view = label(text, size, color);
+        view.setMaxLines(maxLines);
+        view.setEllipsize(TextUtils.TruncateAt.END);
+        return view;
+    }
+
     private LinearLayout card(LinearLayout parent, boolean ownMessage) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -1364,7 +1618,7 @@ public final class ChatActivity extends BaseActivity {
                 availability = "离线";
                 order = 3;
             } else {
-                availability = "";
+                availability = "运行状态未知";
                 order = 2;
             }
             details = join(availability, value(agent, "model"));

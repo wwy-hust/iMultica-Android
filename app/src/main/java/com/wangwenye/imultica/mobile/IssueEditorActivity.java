@@ -2,11 +2,18 @@ package com.wangwenye.imultica.mobile;
 
 import android.app.AlertDialog;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -17,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -30,6 +38,7 @@ public final class IssueEditorActivity extends BaseActivity {
     private String projectTitle;
     private String agentId = "";
     private String agentName = "";
+    private String agentModel = "";
     private String runtimeState = "";
     private EditText title;
     private EditText description;
@@ -60,6 +69,7 @@ public final class IssueEditorActivity extends BaseActivity {
             descriptionRevision = state.getLong("description_revision", -1);
             agentId = state.getString("agent_id", "");
             agentName = state.getString("agent_name", "");
+            agentModel = state.getString("agent_model", "");
             runtimeState = state.getString("runtime_state", "");
             creationUncertain = state.getBoolean("creation_uncertain");
             submittedTitle = state.getString("submitted_title", "");
@@ -98,6 +108,7 @@ public final class IssueEditorActivity extends BaseActivity {
             state.putLong("description_revision", descriptionRevision);
             state.putString("agent_id", agentId);
             state.putString("agent_name", agentName);
+            state.putString("agent_model", agentModel);
             state.putString("runtime_state", runtimeState);
             state.putBoolean("creation_uncertain", creationUncertain);
             state.putBoolean("create_submitting", issue == null && submission != null);
@@ -120,10 +131,11 @@ public final class IssueEditorActivity extends BaseActivity {
         if (issue == null && project != null && !project.isEmpty()) {
             text(projectTitle == null || projectTitle.isEmpty() ? "创建到当前项目" : "项目 · " + projectTitle);
         }
-        title = field("任务标题", initialTitle, false);
-        description = field("任务描述（选填）", initialDescription, true);
+        title = labeledField("任务标题", "输入任务标题", initialTitle, false);
+        description = labeledField("任务说明（选填）", "写下目标、约束或验收要求", initialDescription, true);
         if (issue == null) {
-            agentButton = quietButton("指派智能体", this::pickAgent);
+            heading("执行对象");
+            agentButton = actionButton("指派智能体", false, this::pickAgent);
             agentButton.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             body.addView(agentButton, new LinearLayout.LayoutParams(-1, -2));
             assignmentNote = label("", 13, R.color.muted);
@@ -132,6 +144,8 @@ public final class IssueEditorActivity extends BaseActivity {
             updateAssignment();
             creationRecovery = new LinearLayout(this);
             creationRecovery.setOrientation(LinearLayout.VERTICAL);
+            creationRecovery.setPadding(dp(12), dp(12), dp(12), dp(4));
+            creationRecovery.setBackground(shape(R.color.accent_soft, 0, 12));
             TextView pending = label("创建结果待确认，已保留你填写的内容。", 14, R.color.ink);
             pending.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
             creationRecovery.addView(pending, new LinearLayout.LayoutParams(-1, -2));
@@ -139,9 +153,23 @@ public final class IssueEditorActivity extends BaseActivity {
             body.addView(creationRecovery, new LinearLayout.LayoutParams(-1, -2));
             creationRecovery.setVisibility(creationUncertain ? View.VISIBLE : View.GONE);
         }
-        primaryButton(submitLabel(), this::save);
-        View primary = body.getChildAt(body.getChildCount() - 1);
-        if (primary instanceof Button) submitButton = (Button) primary;
+        LinearLayout footer = new LinearLayout(this);
+        footer.setPadding(dp(16), dp(8), dp(16), dp(8));
+        footer.setBackgroundColor(getColor(R.color.surface));
+        submitButton = actionButton(submitLabel(), true, this::save);
+        footer.addView(submitButton, new LinearLayout.LayoutParams(-1, -2));
+        dock(footer);
+        focusPage();
+    }
+
+    private EditText labeledField(String name, String hint, String value, boolean multiline) {
+        TextView caption = label(name, 14, R.color.ink);
+        caption.setPadding(0, dp(8), 0, dp(4));
+        body.addView(caption);
+        EditText edit = field(hint, value, multiline);
+        edit.setId(View.generateViewId());
+        caption.setLabelFor(edit.getId());
+        return edit;
     }
 
     private String submitLabel() {
@@ -170,10 +198,9 @@ public final class IssueEditorActivity extends BaseActivity {
                     note = "该运行时需要在执行主机上修复，修复后才能执行。";
                     break;
                 default:
-                    String state = runtimeLabel(runtimeState);
-                    note = (state.isEmpty() ? "" : state + "。") + "符合条件时，服务会按任务状态和工作流调度。可在任务详情查看运行。";
+                    note = runtimeLabel(runtimeState) + "。符合条件时，服务会按任务状态和工作流调度。可在任务详情查看运行。";
             }
-            assignmentNote.setText(note);
+            assignmentNote.setText(agentModel.isEmpty() ? note : "模型 · " + agentModel + "\n" + note);
         }
         if (submitButton != null) submitButton.setText(submitLabel());
     }
@@ -182,44 +209,106 @@ public final class IssueEditorActivity extends BaseActivity {
         if (loadingAgents || submission != null) return;
         loadingAgents = true;
         agentButton.setEnabled(false);
+        agentButton.setText("正在载入智能体…");
         if (submitButton != null) submitButton.setEnabled(false);
         run(this::loadAgents, choices -> {
             loadingAgents = false;
             if (submission != null) return;
             agentButton.setEnabled(true);
             if (submitButton != null) submitButton.setEnabled(true);
+            updateAssignment();
             if (choices.isEmpty() && agentId.isEmpty()) {
                 new AlertDialog.Builder(this).setTitle("暂无可指派的智能体")
                         .setMessage("可以先创建任务，之后再指派。")
                         .setPositiveButton("确定", null).show();
                 return;
             }
-            List<String> labels = new ArrayList<>();
-            labels.add("暂不指派");
-            int selected = 0;
-            for (int i = 0; i < choices.size(); i++) {
-                AgentChoice choice = choices.get(i);
-                String availability = runtimeLabel(choice.runtime);
-                labels.add(availability.isEmpty() ? choice.name : choice.name + " · " + availability);
-                if (choice.id.equals(agentId)) selected = i + 1;
-            }
-            new AlertDialog.Builder(this).setTitle("选择智能体")
-                    .setSingleChoiceItems(labels.toArray(new String[0]), selected, (dialog, which) -> {
-                        AgentChoice chosen = which == 0 ? new AgentChoice("", "", "") : choices.get(which - 1);
-                        agentId = chosen.id;
-                        agentName = chosen.name;
-                        runtimeState = chosen.runtime;
-                        updateAssignment();
-                        dialog.dismiss();
-                    })
-                    .setNegativeButton("取消", null).show();
+            showAgentPicker(choices);
         }, failure -> {
             loadingAgents = false;
             if (submission != null) return;
             agentButton.setEnabled(true);
             if (submitButton != null) submitButton.setEnabled(true);
+            updateAssignment();
             error(failure);
         });
+    }
+
+    private void showAgentPicker(List<AgentChoice> choices) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), dp(8), dp(16), 0);
+        panel.setMinimumHeight(dp(Math.min(380, getResources().getConfiguration().screenHeightDp / 2)));
+        panel.setFocusableInTouchMode(true);
+        EditText query = new EditText(this);
+        query.setSingleLine();
+        query.setHint("搜索智能体名称");
+        query.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        styleField(query);
+        panel.addView(query, new LinearLayout.LayoutParams(-1, -2));
+
+        FrameLayout results = new FrameLayout(this);
+        ListView rows = new ListView(this);
+        rows.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_single_choice);
+        rows.setAdapter(adapter);
+        results.addView(rows, new FrameLayout.LayoutParams(-1, -1));
+        TextView empty = label("", 14, R.color.muted);
+        empty.setGravity(Gravity.CENTER);
+        empty.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        results.addView(empty, new FrameLayout.LayoutParams(-1, -1));
+        panel.addView(results, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        List<AgentChoice> matches = new ArrayList<>();
+        Runnable update = () -> {
+            String term = query.getText().toString().trim().toLowerCase(Locale.ROOT);
+            matches.clear();
+            List<String> labels = new ArrayList<>();
+            int checked = -1;
+            for (AgentChoice agent : choices) {
+                if (!agent.name.toLowerCase(Locale.ROOT).contains(term)) continue;
+                if (agent.id.equals(agentId)) checked = matches.size();
+                matches.add(agent);
+                labels.add(agent.name + "\n" + runtimeLabel(agent.runtime)
+                        + (agent.model.isEmpty() ? "" : " · " + agent.model));
+            }
+            adapter.setNotifyOnChange(false);
+            adapter.clear();
+            adapter.addAll(labels);
+            rows.clearChoices();
+            if (checked >= 0) rows.setItemChecked(checked, true);
+            adapter.notifyDataSetChanged();
+            rows.setSelection(0);
+            empty.setText(term.isEmpty() ? "暂无可指派的智能体" : "没有找到匹配的智能体");
+            empty.setVisibility(matches.isEmpty() ? View.VISIBLE : View.GONE);
+        };
+        query.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable value) { update.run(); }
+        });
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("选择智能体").setView(panel)
+                .setNeutralButton("暂不指派", (window, which) -> selectAgent(new AgentChoice("", "", "", "")))
+                .setNegativeButton("取消", null).create();
+        rows.setOnItemClickListener((parent, row, position, id) -> {
+            selectAgent(matches.get(position));
+            dialog.dismiss();
+        });
+        dialog.setOnDismissListener(ignored -> agentButton.requestFocus());
+        if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                        | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        panel.requestFocus();
+        update.run();
+        dialog.show();
+    }
+
+    private void selectAgent(AgentChoice agent) {
+        agentId = agent.id;
+        agentName = agent.name;
+        agentModel = agent.model;
+        runtimeState = agent.runtime;
+        updateAssignment();
     }
 
     private List<AgentChoice> loadAgents() throws Exception {
@@ -246,7 +335,7 @@ public final class IssueEditorActivity extends BaseActivity {
                 continue;
             }
             String current = availability(agent, runtimeById.get(Api.first(agent, "runtime_id")));
-            choices.add(new AgentChoice(id, name, current));
+            choices.add(new AgentChoice(id, name, current, Api.first(agent, "model")));
         }
         choices.sort(Comparator
                 .comparing((AgentChoice choice) -> !"online".equals(choice.runtime))
@@ -286,7 +375,7 @@ public final class IssueEditorActivity extends BaseActivity {
             case "unstable": return "运行时连接不稳定";
             case "unbound": return "未绑定运行时";
             case "blocked": return "运行时需修复";
-            default: return "";
+            default: return "运行时状态未知";
         }
     }
 
@@ -294,11 +383,13 @@ public final class IssueEditorActivity extends BaseActivity {
         final String id;
         final String name;
         final String runtime;
+        final String model;
 
-        AgentChoice(String id, String name, String runtime) {
+        AgentChoice(String id, String name, String runtime, String model) {
             this.id = id;
             this.name = name;
             this.runtime = runtime;
+            this.model = model;
         }
     }
 

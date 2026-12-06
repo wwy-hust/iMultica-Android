@@ -2,6 +2,8 @@ package com.wangwenye.imultica.mobile;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.view.View;
+import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -27,13 +29,15 @@ public final class MainActivity extends BaseActivity {
     }
 
     private void loadWorkspaces() {
-        page("工作区", chooseWorkspace);
-        text("正在载入工作区…");
+        page(chooseWorkspace ? "切换工作区" : "工作区", chooseWorkspace);
+        TextView status = label("正在载入工作区…", 14, R.color.muted);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        body.addView(status);
         run(() -> Api.array(api.get("/api/workspaces"), "workspaces"), this::choose,
                 failure -> {
-                    body.removeAllViews();
-                    primaryButton("重新加载工作区", this::loadWorkspaces);
-                    button("账号设置", this::openSettings);
+                    body.removeView(status);
+                    statePanel("工作区暂时无法载入", "", "重新加载工作区", this::loadWorkspaces);
+                    showWorkspaceOptions(false);
                     error(failure);
                 });
     }
@@ -52,15 +56,37 @@ public final class MainActivity extends BaseActivity {
             }
         }
         body.removeAllViews();
-        if (workspaces.length() == 0) text("该账号没有可访问的工作区。");
+        if (remembered != null) {
+            heading("当前工作区");
+            showWorkspace(remembered);
+        }
+        boolean hasOtherWorkspaces = false;
         for (int index = 0; index < workspaces.length(); index++) {
             JSONObject workspace = workspaces.optJSONObject(index);
-            if (Api.first(workspace, "id").isEmpty()) continue;
-            row(Api.first(workspace, "name", "slug"), workspace == remembered ? "当前工作区" : "",
-                    () -> enter(workspace));
+            if (workspace == remembered || Api.first(workspace, "id").isEmpty()) continue;
+            if (!hasOtherWorkspaces) heading(remembered == null ? "可访问的工作区" : "其他工作区");
+            hasOtherWorkspaces = true;
+            showWorkspace(workspace);
         }
-        button("刷新工作区", this::loadWorkspaces);
-        button("账号设置", this::openSettings);
+        boolean hasWorkspaces = remembered != null || hasOtherWorkspaces;
+        if (!hasWorkspaces) {
+            statePanel("该账号没有可访问的工作区", "", "刷新工作区", this::loadWorkspaces);
+        }
+        showWorkspaceOptions(hasWorkspaces);
+    }
+
+    private void showWorkspace(JSONObject workspace) {
+        row(Api.first(workspace, "name", "slug"), "", () -> enter(workspace));
+    }
+
+    private void showWorkspaceOptions(boolean showRefresh) {
+        toolbarOverflow("工作区选项", () -> {
+            String[] actions = showRefresh ? new String[]{"刷新工作区", "账号设置"} : new String[]{"账号设置"};
+            showActionSheet("工作区选项", actions, which -> {
+                if (showRefresh && which == 0) loadWorkspaces();
+                else openSettings();
+            });
+        });
     }
 
     private JSONObject remembered(JSONArray workspaces) {

@@ -1,6 +1,8 @@
 package com.wangwenye.imultica.mobile;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.Uri;
 
 import org.json.JSONArray;
@@ -20,6 +22,7 @@ import java.util.UUID;
 final class Api {
     static final String ORIGIN = "https://api.multica.woa.com";
     private static final int MAX_JSON_BYTES = 24 * 1024 * 1024;
+    private static final int MAX_IMAGE_BYTES = 16 * 1024 * 1024;
     private final Context context;
     private final String workspace;
     private final String tokenOverride;
@@ -98,21 +101,81 @@ final class Api {
     }
 
     void download(String attachmentId, Uri destination) throws Exception {
+        HttpURLConnection connection = attachmentResponse(attachmentId, 60_000);
+        try (InputStream input = connection.getInputStream();
+             OutputStream output = context.getContentResolver().openOutputStream(destination, "wt")) {
+            if (output == null) throw new IOException("无法写入所选的位置。");
+            copy(input, output);
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    Bitmap attachmentImage(String attachmentId, int maxEdgePx, boolean thumbnail) throws Exception {
+        if (thumbnail) {
+            try {
+                String path = "/api/attachments/" + segment(attachmentId) + "/thumbnail";
+                HttpURLConnection connection = open("GET", path);
+                connection.setReadTimeout(12_000);
+                return decodeAttachmentImage(readImageBytes(connection, MAX_IMAGE_BYTES), maxEdgePx);
+            } catch (IOException unavailableThumbnail) {
+                // Older records and unsupported thumbnails can still use the original.
+            }
+        }
+        byte[] bytes = attachmentImageBytes(attachmentId, MAX_IMAGE_BYTES);
+        return decodeAttachmentImage(bytes, maxEdgePx);
+    }
+
+    private Bitmap decodeAttachmentImage(byte[] bytes, int maxEdgePx) throws IOException {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        if (options.outWidth < 1 || options.outHeight < 1) throw new IOException("此图片格式暂不可预览。");
+        options.inJustDecodeBounds = false;
+        options.inSampleSize = 1;
+        int longestSide = Math.max(options.outWidth, options.outHeight);
+        int edgeLimit = Math.max(1, maxEdgePx);
+        while ((longestSide + (long) options.inSampleSize - 1) / options.inSampleSize > edgeLimit) {
+            options.inSampleSize *= 2;
+        }
+        Bitmap image = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        if (image == null) throw new IOException("无法读取图片。");
+        return image;
+    }
+
+    private byte[] attachmentImageBytes(String attachmentId, int maxBytes) throws Exception {
+        return readImageBytes(attachmentResponse(attachmentId, 20_000), maxBytes);
+    }
+
+    private byte[] readImageBytes(HttpURLConnection connection, int maxBytes) throws IOException {
+        try {
+            long length = connection.getContentLengthLong();
+            if (length > maxBytes) throw new IOException("图片过大，请保存原图后查看。");
+            try (InputStream input = connection.getInputStream();
+                 ByteArrayOutputStream output = new ByteArrayOutputStream(
+                         length > 0 ? (int) length : 16_384)) {
+                byte[] buffer = new byte[16_384];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    if (count > maxBytes - output.size()) throw new IOException("图片过大，请保存原图后查看。");
+                    output.write(buffer, 0, count);
+                }
+                return output.toByteArray();
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private HttpURLConnection attachmentResponse(String attachmentId, int readTimeout) throws Exception {
         if (attachmentId.isEmpty()) throw new IllegalArgumentException("缺少附件标识");
         HttpURLConnection connection = open("GET", "/api/attachments/" + segment(attachmentId) + "/download");
         try {
             for (int redirects = 0; redirects <= 4; redirects++) {
-                connection.setReadTimeout(60_000);
+                connection.setReadTimeout(readTimeout);
                 connection.setRequestProperty("Accept", "*/*");
                 int status = connection.getResponseCode();
-                if (status >= 200 && status < 300) {
-                    try (InputStream input = connection.getInputStream();
-                         OutputStream output = context.getContentResolver().openOutputStream(destination, "wt")) {
-                        if (output == null) throw new IOException("无法写入所选的位置。");
-                        copy(input, output);
-                    }
-                    return;
-                }
+                if (status >= 200 && status < 300) return connection;
                 if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) {
                     throw responseError(connection, status);
                 }
@@ -130,8 +193,9 @@ final class Api {
                 connection.setConnectTimeout(12_000);
             }
             throw new IOException("附件下载地址已失效，请重试。");
-        } finally {
+        } catch (Exception failure) {
             connection.disconnect();
+            throw failure;
         }
     }
 

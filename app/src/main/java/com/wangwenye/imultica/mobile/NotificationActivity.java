@@ -1,9 +1,11 @@
 package com.wangwenye.imultica.mobile;
 
 import android.os.Bundle;
+import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.Switch;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONObject;
@@ -19,6 +21,7 @@ public final class NotificationActivity extends BaseActivity {
 
     private final Map<String, Preference> preferences = new LinkedHashMap<>();
     private Button save;
+    private LinearLayout switches;
     private boolean saving;
     private boolean applying;
 
@@ -31,14 +34,15 @@ public final class NotificationActivity extends BaseActivity {
     private void load() {
         page("通知设置");
         if (workspaceId().isEmpty()) {
-            text("请先选择工作区。");
+            statePanel("请先选择工作区", "", null, null);
             return;
         }
-        text("正在读取工作区的通知设置…");
+        TextView loading = label("正在读取工作区的通知设置…", 14, R.color.muted);
+        loading.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        body.addView(loading);
         run(() -> readPreferences(api.get(ENDPOINT)), this::showPreferences, failure -> {
-            page("通知设置");
-            text("无法读取工作区的通知设置。");
-            button("重试", this::load);
+            body.removeView(loading);
+            statePanel("无法读取工作区的通知设置", "", "重试", this::load);
             error(failure);
         });
     }
@@ -47,8 +51,9 @@ public final class NotificationActivity extends BaseActivity {
         page("通知设置");
         preferences.clear();
 
-        heading("收件箱");
-        text("选择要在此工作区的收件箱中接收的动态。");
+        String workspace = workspaceName();
+        startGroup("收件箱", workspace.isEmpty()
+                ? "选择此工作区的收件箱通知。" : "适用于 " + workspace + " 的收件箱通知。");
         toggle("assignments", "任务分配", true);
         toggle("mentions", "提及我", true);
         toggle("reactions", "回应", true);
@@ -59,10 +64,9 @@ public final class NotificationActivity extends BaseActivity {
         toggle("new_issues", "项目中的新任务", true);
         toggle("agent_activity", "智能体动态", true);
         toggle("others_issues", "接收他人任务的全部动态", false, "key_updates");
-        text("适用于你因提交、评论或被提及而订阅的他人任务。关闭后仍接收提及、讨论串回复和交接。");
+        groupNote("适用于你因提交、评论或被提及而订阅的他人任务。关闭后仍接收提及、讨论串回复和交接。");
 
-        heading("自动归档");
-        text("你对任务执行以下操作时，可自动归档收件箱中该任务的通知。");
+        startGroup("自动归档", "选择哪些任务操作会自动归档相关通知。");
         toggle("auto_archive_completed", "将任务标为完成或关闭", true);
         toggle("auto_archive_on_agent_trigger", "触发智能体执行", true);
         toggle("auto_archive_on_comment", "添加评论", false);
@@ -73,19 +77,35 @@ public final class NotificationActivity extends BaseActivity {
         toggle("auto_archive_on_dates", "更改日期", false);
         toggle("auto_archive_on_labels", "更改标签", false);
 
-        heading("系统通知");
-        text("以下设置适用于支持系统通知的其他客户端。此 Android 版目前在收件箱内显示通知。");
+        startGroup("系统通知", "适用于支持系统通知的客户端。当前安卓客户端在收件箱内显示通知。");
         toggle("system_notifications", "允许弹出系统通知", true);
         toggle("chat_replies", "聊天回复的系统通知", true);
 
-        save = new Button(this, null, android.R.attr.buttonStyle);
-        save.setAllCaps(false);
-        save.setText("保存更改");
-        save.setTextSize(15);
-        save.setMinHeight(dp(48));
-        save.setOnClickListener(view -> savePreferences());
-        body.addView(save, new LinearLayout.LayoutParams(-1, -2));
+        save = actionButton("保存更改", true, this::savePreferences);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setPadding(dp(16), dp(8), dp(16), dp(8));
+        actions.setBackgroundColor(getColor(R.color.surface));
+        actions.addView(save, new LinearLayout.LayoutParams(-1, -2));
+        dock(actions);
         applyPreferences(response);
+    }
+
+    private void startGroup(String title, String description) {
+        heading(title);
+        TextView intro = label(description, 13, R.color.muted);
+        intro.setPadding(0, 0, 0, dp(8));
+        body.addView(intro);
+        switches = new LinearLayout(this);
+        switches.setOrientation(LinearLayout.VERTICAL);
+        switches.setPadding(dp(12), 0, dp(12), 0);
+        switches.setBackground(shape(R.color.surface, R.color.line, 12));
+        body.addView(switches, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void groupNote(String message) {
+        TextView note = label(message, 13, R.color.muted);
+        note.setPadding(0, dp(4), 0, dp(12));
+        switches.addView(note);
     }
 
     private void toggle(String key, String label, boolean enabledByDefault) {
@@ -96,10 +116,15 @@ public final class NotificationActivity extends BaseActivity {
         Switch control = new Switch(this);
         control.setText(label);
         control.setTextSize(16);
-        control.setTextColor(getColor(R.color.ink));
         control.setMinimumHeight(dp(48));
-        control.setPadding(dp(2), dp(4), dp(2), dp(4));
-        body.addView(control, new LinearLayout.LayoutParams(-1, -2));
+        control.setPadding(0, dp(8), 0, dp(8));
+        control.setSwitchPadding(dp(12));
+        if (switches.getChildCount() > 0) {
+            View divider = new View(this);
+            divider.setBackgroundColor(getColor(R.color.line));
+            switches.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+        }
+        switches.addView(control, new LinearLayout.LayoutParams(-1, -2));
         preferences.put(key, new Preference(label, enabledByDefault, disabledValue, control));
         control.setOnCheckedChangeListener((button, checked) -> {
             if (!applying) updateControls();

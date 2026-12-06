@@ -4,6 +4,7 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Bundle;
+import android.text.Layout;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -40,6 +41,7 @@ public final class InboxActivity extends BaseActivity {
     private String nextCursor = "";
     private JSONArray items;
     private LinearLayout feed;
+    private LinearLayout statusPanel;
     private TextView status;
     private LinearLayout empty;
     private Button retry;
@@ -50,6 +52,7 @@ public final class InboxActivity extends BaseActivity {
     private boolean openingRun;
     private int runLookup;
     private int restoreScroll;
+    private int inboxScroll;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -60,6 +63,7 @@ public final class InboxActivity extends BaseActivity {
             filter = state.getInt("filter", defaultFilter);
             cursor = state.getString("cursor");
             restoreScroll = state.getInt("scroll");
+            inboxScroll = state.getInt("inbox_scroll");
         }
         show();
     }
@@ -70,6 +74,7 @@ public final class InboxActivity extends BaseActivity {
         state.putInt("filter", filter);
         state.putString("cursor", cursor);
         state.putInt("scroll", items == null ? restoreScroll : scroll.getScrollY());
+        state.putInt("inbox_scroll", inboxScroll);
         super.onSaveInstanceState(state);
     }
 
@@ -87,20 +92,24 @@ public final class InboxActivity extends BaseActivity {
         empty = null;
         items = null;
         nextCursor = "";
-        page(SECTIONS[section]);
-        workspaceNavigation("inbox");
+        page(SECTIONS[section], section != INBOX || !isWorkspaceRoot());
+        toolbarOverflow("收件箱选项", this::showOptions);
+        if (section == INBOX) workspaceNavigation("inbox");
         if (section == INBOX) addFilters();
-        Button options = quietButton("收件箱选项", this::showOptions);
-        LinearLayout.LayoutParams optionsPosition = new LinearLayout.LayoutParams(-2, -2);
-        optionsPosition.gravity = Gravity.END;
-        body.addView(options, optionsPosition);
+        statusPanel = new LinearLayout(this);
+        statusPanel.setOrientation(LinearLayout.VERTICAL);
+        statusPanel.setPadding(dp(12), dp(8), dp(12), dp(8));
+        statusPanel.setBackground(shape(R.color.surface, R.color.line, 12));
+        statusPanel.setVisibility(View.GONE);
         status = label("", 14, R.color.muted);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        status.setPadding(dp(3), dp(4), dp(3), dp(7));
-        body.addView(status, new LinearLayout.LayoutParams(-1, -2));
+        statusPanel.addView(status, new LinearLayout.LayoutParams(-1, -2));
         retry = quietButton("重试", this::refresh);
         retry.setVisibility(View.GONE);
-        body.addView(retry, new LinearLayout.LayoutParams(-2, -2));
+        statusPanel.addView(retry, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams panelSize = new LinearLayout.LayoutParams(-1, -2);
+        panelSize.bottomMargin = dp(8);
+        body.addView(statusPanel, panelSize);
         feed = new LinearLayout(this);
         feed.setOrientation(LinearLayout.VERTICAL);
         body.addView(feed, new LinearLayout.LayoutParams(-1, -2));
@@ -109,16 +118,26 @@ public final class InboxActivity extends BaseActivity {
 
     private void addFilters() {
         LinearLayout strip = new LinearLayout(this);
-        strip.setGravity(Gravity.CENTER_VERTICAL);
+        strip.setBaselineAligned(false);
+        android.content.res.Configuration configuration = getResources().getConfiguration();
+        boolean compact = configuration.screenWidthDp <= 360 || configuration.fontScale >= 1.35f;
         for (int selection : FILTER_ORDER) {
             Button button = quietButton(FILTERS[selection], () -> selectFilter(selection));
             filters[selection] = button;
-            button.setPadding(dp(4), dp(6), dp(4), dp(6));
-            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, -2, 1);
-            size.setMarginEnd(dp(4));
+            button.setPadding(dp(3), dp(6), dp(3), dp(6));
+            button.setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED);
+            if (compact) {
+                button.setLetterSpacing(0f);
+                button.setMinimumWidth(dp(48));
+            }
+            LinearLayout.LayoutParams size = compact && selection == UNREAD
+                    ? new LinearLayout.LayoutParams(-2, -1) : new LinearLayout.LayoutParams(0, -1, 1);
+            if (selection != ALL) size.setMarginEnd(dp(4));
             strip.addView(button, size);
         }
-        body.addView(strip, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams stripSize = new LinearLayout.LayoutParams(-1, -2);
+        stripSize.bottomMargin = dp(8);
+        body.addView(strip, stripSize);
         updateFilters();
     }
 
@@ -131,11 +150,7 @@ public final class InboxActivity extends BaseActivity {
 
     private void updateFilters() {
         for (int i = 0; i < filters.length; i++) {
-            Button button = filters[i];
-            boolean selected = filter == i;
-            button.setSelected(selected);
-            button.setTypeface(Typeface.DEFAULT, selected ? Typeface.BOLD : Typeface.NORMAL);
-            button.setBackground(selected ? shape(R.color.accent_soft, 0, 12) : null);
+            setFilterSelected(filters[i], filter == i);
         }
     }
 
@@ -169,10 +184,13 @@ public final class InboxActivity extends BaseActivity {
 
     private void openSection(int destination, String pageCursor) {
         if (applying) return;
+        if (section == INBOX) inboxScroll = items == null ? restoreScroll : scroll.getScrollY();
+        boolean changedSection = section != destination;
         section = destination;
         cursor = pageCursor;
-        restoreScroll = 0;
+        restoreScroll = destination == INBOX ? inboxScroll : 0;
         show();
+        if (changedSection) animatePageChange();
     }
 
     private void refresh() {
@@ -233,7 +251,7 @@ public final class InboxActivity extends BaseActivity {
 
     private void setStatus(String value) {
         status.setText(value);
-        status.setVisibility(value.isEmpty() ? View.GONE : View.VISIBLE);
+        statusPanel.setVisibility(value.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     private void renderFeed(int offset) {
@@ -259,6 +277,8 @@ public final class InboxActivity extends BaseActivity {
             else message = "这里还没有通知。";
             empty = new LinearLayout(this);
             empty.setOrientation(LinearLayout.VERTICAL);
+            empty.setPadding(dp(12), dp(14), dp(12), dp(8));
+            empty.setBackground(shape(R.color.surface, R.color.line, 12));
             empty.addView(label(message, 15, R.color.muted));
             if (section == INBOX && filter != ALL) {
                 empty.addView(quietButton("查看全部通知", () -> selectFilter(ALL)),
@@ -349,6 +369,7 @@ public final class InboxActivity extends BaseActivity {
                              boolean unread, Runnable open, Runnable showActions) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.TOP);
+        row.setBaselineAligned(false);
         row.setBackgroundColor(getColor(R.color.surface));
         LinearLayout main = new LinearLayout(this);
         main.setOrientation(LinearLayout.VERTICAL);
@@ -357,8 +378,9 @@ public final class InboxActivity extends BaseActivity {
         main.setFocusable(true);
         main.setOnClickListener(view -> open.run());
         TypedValue ripple = new TypedValue();
-        getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
-        main.setForeground(getDrawable(ripple.resourceId));
+        if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true) && ripple.resourceId != 0) {
+            main.setForeground(getDrawable(ripple.resourceId));
+        }
         TextView name = label(title, 16, unread ? R.color.accent : R.color.ink);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         name.setMaxLines(2);
@@ -377,10 +399,12 @@ public final class InboxActivity extends BaseActivity {
             options.setContentDescription("通知选项 · " + description);
             row.addView(options, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
+        if (feed.getChildCount() != 0) {
+            View divider = new View(this);
+            divider.setBackgroundColor(getColor(R.color.line));
+            feed.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+        }
         feed.addView(row, new LinearLayout.LayoutParams(-1, -2));
-        View divider = new View(this);
-        divider.setBackgroundColor(getColor(R.color.line));
-        feed.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
     }
 
     private void addEventText(LinearLayout target, String text, int size, int color, int maxLines) {
@@ -495,9 +519,7 @@ public final class InboxActivity extends BaseActivity {
     }
 
     private void options(String title, ArrayList<String> actions, ArrayList<Runnable> handlers) {
-        new AlertDialog.Builder(this).setTitle(title)
-                .setItems(actions.toArray(new String[0]), (dialog, which) -> handlers.get(which).run())
-                .setNegativeButton("返回", null).show();
+        showActionSheet(title, actions.toArray(new String[0]), which -> handlers.get(which).run());
     }
 
     private void snooze(String id) {

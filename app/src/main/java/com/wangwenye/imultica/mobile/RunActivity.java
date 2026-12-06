@@ -1,7 +1,11 @@
 package com.wangwenye.imultica.mobile;
 
 import android.app.AlertDialog;
+import android.graphics.Typeface;
 import android.os.Bundle;
+import android.view.View;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -67,44 +71,66 @@ public final class RunActivity extends BaseActivity {
         if (actionPending != null) return;
         inTranscript = false;
         page("执行详情");
-        button("刷新", this::load);
-        if (!receipt.isEmpty()) text(receipt);
+        toolbarAction("刷新", this::load);
+        if (!receipt.isEmpty()) {
+            TextView confirmation = label(receipt, 14, R.color.ink);
+            confirmation.setBackground(shape(R.color.accent_soft, 0, 12));
+            confirmation.setPadding(dp(12), dp(8), dp(12), dp(8));
+            confirmation.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            body.addView(confirmation, entrySpacing());
+        }
         if (task == null || task.isEmpty()) {
             text("缺少执行记录标识。");
             return;
         }
         if (issue == null || issue.isEmpty()) {
             text("可查看这次执行的日志。");
-            primaryButton("查看执行日志", this::transcript);
+            primaryButton("查看执行日志", () -> transcript(true));
             return;
         }
+        TextView loading = label("正在载入执行记录…", 14, R.color.muted);
+        body.addView(loading, entrySpacing());
         run(() -> IssueContext.entries(api.get("/api/issues/" + Api.segment(issue) + "/task-runs",
                 "view", "timeline"), "tasks", "runs"), tasks -> {
+            body.removeView(loading);
             for (int i = 0; i < tasks.length(); i++) {
                 JSONObject item = tasks.optJSONObject(i);
                 if (!task.equals(IssueContext.runId(item))) continue;
                 if (IssueContext.canShowRun(item)) showRun(item);
                 else text("此执行记录不可查看。");
+                linkedTask();
                 return;
             }
             text(receipt.isEmpty() ? "当前列表中没有这条执行记录。" : "执行记录暂未更新，可稍后刷新。");
+            linkedTask();
         }, failure -> {
-            if (isRestricted(failure)) text("此执行记录不可查看。");
-            else error(failure);
+            loading.setText(isRestricted(failure) ? "此执行记录不可查看。" : "执行记录暂时无法载入。");
+            linkedTask();
+            if (!isRestricted(failure)) error(failure);
         });
-        button("查看关联任务", () -> startActivity(workspaceScreen(IssueDetailActivity.class)
-                .putExtra("issue_id", issue)));
+    }
+
+    private void linkedTask() {
+        body.addView(quietButton("查看关联任务", () -> startActivity(workspaceScreen(IssueDetailActivity.class)
+                .putExtra("issue_id", issue))), new LinearLayout.LayoutParams(-2, -2));
     }
 
     private void showRun(JSONObject record) {
         String status = Api.first(record, "status");
-        heading(IssueContext.runState(status));
+        LinearLayout summary = new LinearLayout(this);
+        summary.setOrientation(LinearLayout.VERTICAL);
+        summary.setPadding(dp(12), dp(12), dp(12), dp(12));
+        summary.setBackground(shape(R.color.surface, R.color.line, 12));
+        TextView heading = label(IssueContext.runState(status), 18, R.color.ink);
+        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        summary.addView(heading);
         String name = IssueContext.agentName(record);
         if (name.isEmpty()) name = agentName;
-        if (name != null && !name.isEmpty()) text("智能体 · " + name);
+        if (name != null && !name.isEmpty()) summary.addView(label("智能体 · " + name, 14, R.color.muted));
         String time = IssueText.date(IssueContext.runTime(record));
-        if (!time.isEmpty()) text(time);
-        primaryButton("查看执行日志", this::transcript);
+        if (!time.isEmpty()) summary.addView(label(time, 13, R.color.muted));
+        body.addView(summary, entrySpacing());
+        primaryButton("查看执行日志", () -> transcript(true));
         if (IssueContext.isActive(status)) {
             button("取消执行", () -> confirm(false));
         } else if ("failed".equals(status) || "cancelled".equals(status)
@@ -114,11 +140,19 @@ public final class RunActivity extends BaseActivity {
     }
 
     private void transcript() {
+        transcript(false);
+    }
+
+    private void transcript(boolean entering) {
         if (actionPending != null || task == null || task.isEmpty()) return;
         inTranscript = true;
         page("执行日志");
-        button("刷新日志", this::transcript);
+        toolbarAction("刷新", this::transcript);
+        TextView loading = label("正在载入执行日志…", 14, R.color.muted);
+        body.addView(loading, entrySpacing());
+        if (entering) animatePageChange();
         run(() -> IssueContext.entries(api.get(path() + "/messages"), "messages"), items -> {
+            body.removeView(loading);
             boolean visible = false;
             for (int index = 0; index < items.length(); index++) {
                 JSONObject item = items.optJSONObject(index);
@@ -129,16 +163,35 @@ public final class RunActivity extends BaseActivity {
                 if (content.isEmpty()) content = Api.first(item, "tool");
                 if (content.isEmpty()) continue;
                 String date = IssueText.date(Api.first(item, "created_at"));
-                heading(logKind(kind) + (date.isEmpty() ? "" : " · " + date));
-                text(content);
-                if (!hidden && item.optBoolean("output_truncated")) text("输出已截断。");
+                LinearLayout entry = new LinearLayout(this);
+                entry.setOrientation(LinearLayout.VERTICAL);
+                entry.setPadding(dp(12), dp(10), dp(12), dp(10));
+                entry.setBackground(shape(R.color.surface, R.color.line, 12));
+                TextView type = label(logKind(kind), 16, R.color.ink);
+                type.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                entry.addView(type);
+                if (!date.isEmpty()) entry.addView(label(date, 12, R.color.muted));
+                TextView output = label(content, 15, R.color.ink);
+                output.setPadding(0, dp(8), 0, 0);
+                output.setTextIsSelectable(!hidden);
+                entry.addView(output);
+                if (!hidden && item.optBoolean("output_truncated")) {
+                    entry.addView(label("输出已截断。", 13, R.color.muted));
+                }
+                body.addView(entry, entrySpacing());
                 visible = true;
             }
             if (!visible) text("暂无执行日志。");
         }, failure -> {
-            if (isRestricted(failure)) text("此执行日志不可查看。");
-            else error(failure);
+            loading.setText(isRestricted(failure) ? "此执行日志不可查看。" : "执行日志暂时无法载入。");
+            if (!isRestricted(failure)) error(failure);
         });
+    }
+
+    private LinearLayout.LayoutParams entrySpacing() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(8);
+        return params;
     }
 
     private static String logKind(String kind) {
@@ -220,7 +273,9 @@ public final class RunActivity extends BaseActivity {
     @Override
     public void onBackPressed() {
         if (actionPending != null) return;
-        if (inTranscript) load();
-        else super.onBackPressed();
+        if (inTranscript) {
+            load();
+            animatePageChange();
+        } else super.onBackPressed();
     }
 }

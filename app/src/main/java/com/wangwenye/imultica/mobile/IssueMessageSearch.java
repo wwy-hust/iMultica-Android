@@ -96,13 +96,10 @@ final class IssueMessageSearch extends Dialog {
         searchBar.setPadding(host.dp(16), host.dp(4), host.dp(8), host.dp(8));
         searchBar.setBackgroundColor(host.getColor(R.color.surface));
         input = new EditText(host);
-        input.setTextSize(16);
-        input.setMinHeight(host.dp(48));
         input.setSingleLine(true);
         input.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         input.setHint("搜索关键词或作者");
-        input.setPadding(host.dp(10), host.dp(6), host.dp(10), host.dp(6));
-        input.setBackground(host.shape(R.color.page_background, R.color.line, 12));
+        host.styleField(input);
         input.setText(query);
         input.setSelection(input.length());
         searchBar.addView(input, new LinearLayout.LayoutParams(0, -2, 1));

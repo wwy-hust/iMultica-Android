@@ -4,6 +4,8 @@ import android.app.AlertDialog;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.View;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -64,7 +66,12 @@ public final class DocsActivity extends BaseActivity {
     @Override
     public void onBackPressed() {
         if (backAction == null) super.onBackPressed();
-        else backAction.run();
+        else navigate(backAction);
+    }
+
+    private void navigate(Runnable target) {
+        target.run();
+        animatePageChange();
     }
 
     private void screen(String title, Runnable back) {
@@ -81,11 +88,15 @@ public final class DocsActivity extends BaseActivity {
             return;
         }
         screen("知识库", id.isEmpty() ? null : () -> showFolder(""));
-        button("刷新", () -> fetchFolder(id));
         fetchFolder(id);
     }
 
     private void fetchFolder(String id) {
+        TextView waiting = tree == null ? label("正在载入知识库…", 14, R.color.muted) : null;
+        if (waiting != null) {
+            waiting.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            body.addView(waiting);
+        }
         run(() -> {
             JSONObject result = record(api.get(DOCS));
             collection(result, "folders");
@@ -94,6 +105,12 @@ public final class DocsActivity extends BaseActivity {
         }, result -> {
             tree = result;
             renderFolder(id);
+        }, failure -> {
+            if (waiting != null) {
+                body.removeView(waiting);
+                statePanel("知识库暂时无法载入", "", "重试", () -> showFolder(id));
+            }
+            error(failure);
         });
     }
 
@@ -108,27 +125,38 @@ public final class DocsActivity extends BaseActivity {
         }
         String parent = value(folder, "parent_id");
         screen(folder == null ? "知识库" : titleOf(folder), folder == null ? null : () -> showFolder(parent));
-        button("查找文档", this::showSearch);
-        button("新建文档", () -> editDoc(null));
-        button("新建文件夹", () -> editFolder(null));
-        if (folder != null) button("重命名文件夹", () -> editFolder(folder));
-        button("刷新", () -> fetchFolder(id));
-        boolean hasChildren = false;
+        toolbarIcon(R.drawable.ic_search, "查找文档", () -> navigate(this::showSearch));
+        toolbarOverflow("知识库选项", () -> openFolderOptions(id, folder));
+        primaryButton("新建文档", () -> editDoc(null));
+        boolean hasFolders = false;
         for (int i = 0; i < folders.length(); i++) {
             JSONObject child = folders.optJSONObject(i);
             String childId = value(child, "id");
             if (childId.isEmpty() || !id.equals(value(child, "parent_id"))) continue;
-            hasChildren = true;
-            row(titleOf(child), "文件夹", () -> showFolder(childId));
+            if (!hasFolders) heading("文件夹");
+            hasFolders = true;
+            row(titleOf(child), "", () -> navigate(() -> showFolder(childId)));
         }
+        boolean hasDocs = false;
         for (int i = 0; i < docs.length(); i++) {
             JSONObject document = docs.optJSONObject(i);
             String childId = value(document, "id");
             if (childId.isEmpty() || !id.equals(value(document, "folder_id"))) continue;
-            hasChildren = true;
-            row(titleOf(document), when(document, "updated_at"), () -> showDoc(childId));
+            if (!hasDocs) heading("文档");
+            hasDocs = true;
+            row(titleOf(document), when(document, "updated_at"), () -> navigate(() -> showDoc(childId)));
         }
-        if (!hasChildren) text("此处还没有文档或文件夹。");
+        if (!hasFolders && !hasDocs) statePanel("此处还没有文档或文件夹", "", null, null);
+    }
+
+    private void openFolderOptions(String id, JSONObject folder) {
+        String[] actions = folder == null ? new String[]{"新建文件夹", "刷新"}
+                : new String[]{"新建文件夹", "重命名文件夹", "刷新"};
+        showActionSheet("知识库选项", actions, which -> {
+            if (which == 0) editFolder(null);
+            else if (folder != null && which == 1) editFolder(folder);
+            else fetchFolder(id);
+        });
     }
 
     private void showSearch() {
@@ -136,7 +164,7 @@ public final class DocsActivity extends BaseActivity {
         docId = "";
         screen("查找文档", () -> showFolder(folderId));
         EditText field = field("搜索标题和正文", searchQuery, false);
-        button("搜索", () -> {
+        Runnable search = () -> {
             String query = field.getText().toString().trim();
             if (query.isEmpty()) {
                 field.setError("请输入搜索词");
@@ -144,30 +172,52 @@ public final class DocsActivity extends BaseActivity {
             }
             searchQuery = query;
             showSearch();
+        };
+        field.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        field.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId != EditorInfo.IME_ACTION_SEARCH) return false;
+            search.run();
+            return true;
         });
-        if (!searchQuery.isEmpty()) appendSearchResults(searchQuery, 0);
+        primaryButton("搜索", search);
+        if (!searchQuery.isEmpty()) appendSearchResults(searchQuery, 0, null);
     }
 
-    private void appendSearchResults(String query, int offset) {
+    private void appendSearchResults(String query, int offset, Button previous) {
+        TextView waiting = offset == 0 ? label("正在搜索文档…", 14, R.color.muted) : null;
+        if (waiting != null) {
+            waiting.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            body.addView(waiting);
+        }
         run(() -> collection(api.get(DOCS + "/search", "q", query,
                 "limit", String.valueOf(SEARCH_PAGE), "offset", String.valueOf(offset)), "docs"), hits -> {
-            if (hits.length() == 0) text(offset == 0 ? "未找到匹配的文档。" : "已显示全部结果。");
+            if (waiting != null) body.removeView(waiting);
+            if (previous != null) body.removeView(previous);
+            if (hits.length() == 0) {
+                statePanel(offset == 0 ? "未找到匹配的文档" : "已显示全部结果", "", null, null);
+            }
             for (int i = 0; i < hits.length(); i++) {
                 JSONObject hit = hits.optJSONObject(i);
                 String id = value(hit, "id");
                 if (id.isEmpty()) continue;
-                row(titleOf(hit), Api.first(hit, "matched_snippet", "updated_at"), () -> showDoc(id));
+                row(titleOf(hit), Api.first(hit, "matched_snippet", "updated_at"), () -> navigate(() -> showDoc(id)));
             }
             if (hits.length() == SEARCH_PAGE) {
-                Button more = new Button(this);
-                more.setAllCaps(false);
-                more.setText("加载更多");
+                Button more = quietButton("加载更多", null);
                 more.setOnClickListener(view -> {
-                    body.removeView(more);
-                    appendSearchResults(query, offset + SEARCH_PAGE);
+                    more.setEnabled(false);
+                    appendSearchResults(query, offset + SEARCH_PAGE, more);
                 });
                 body.addView(more);
             }
+        }, failure -> {
+            if (waiting != null) {
+                body.removeView(waiting);
+                statePanel("搜索暂时不可用", "", null, null);
+            } else {
+                previous.setEnabled(true);
+            }
+            error(failure);
         });
     }
 
@@ -179,44 +229,59 @@ public final class DocsActivity extends BaseActivity {
     private void showDoc(String id) {
         docId = id;
         screen("文档", this::backToList);
-        button("刷新", () -> showDoc(id));
-        run(() -> document(api.get(docPath(id))), this::renderDoc);
+        TextView waiting = label("正在载入文档…", 14, R.color.muted);
+        waiting.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        body.addView(waiting);
+        run(() -> document(api.get(docPath(id))), this::renderDoc, failure -> {
+            body.removeView(waiting);
+            statePanel("文档暂时无法载入", "", "重试", () -> showDoc(id));
+            error(failure);
+        });
     }
 
     private void renderDoc(JSONObject document) {
         String id = value(document, "id");
         docId = id;
         screen(titleOf(document), this::backToList);
-        text("更新于 " + when(document, "updated_at") + " · 修订 " + document.optLong("revision"));
-        button("编辑文档", () -> editDoc(document));
-        button("讨论", () -> showDiscussion(id));
-        button("历史版本", () -> showVersions(document));
+        toolbarAction("讨论", () -> navigate(() -> showDiscussion(id)));
+        toolbarOverflow("文档选项", () -> showActionSheet("文档选项",
+                new String[]{"编辑文档", "历史版本", "刷新"}, which -> {
+                    if (which == 0) editDoc(document);
+                    else if (which == 1) navigate(() -> showVersions(document));
+                    else run(() -> document(api.get(docPath(id))), this::renderDoc);
+                }));
+        TextView metadata = label("更新于 " + when(document, "updated_at") + " · 修订 "
+                + document.optLong("revision"), 13, R.color.muted);
+        metadata.setPadding(0, 0, 0, dp(12));
+        body.addView(metadata);
         showMarkdown(value(document, "content"));
     }
 
     private void showMarkdown(String markdown) {
         if (markdown.isEmpty()) {
-            text("正文为空。");
-            return;
-        }
-        if (markdown.length() <= TEXT_PAGE) {
-            text(markdown);
+            statePanel("正文为空", "", null, null);
             return;
         }
         TextView reading = label("", 15, R.color.ink);
         reading.setTextIsSelectable(true);
+        reading.setPadding(dp(12), dp(12), dp(12), dp(12));
+        reading.setBackground(shape(R.color.surface, R.color.line, 12));
+        if (markdown.length() <= TEXT_PAGE) {
+            reading.setText(IssueMarkdown.render(markdown, getColor(R.color.accent_soft)));
+            body.addView(reading, new LinearLayout.LayoutParams(-1, -2));
+            return;
+        }
         TextView index = label("", 13, R.color.muted);
-        Button previous = new Button(this);
-        Button next = new Button(this);
-        previous.setAllCaps(false);
-        next.setAllCaps(false);
-        previous.setText("上一段");
-        next.setText("下一段");
+        index.setGravity(Gravity.CENTER);
+        index.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        Button previous = quietButton("上一段", null);
+        Button next = quietButton("下一段", null);
         LinearLayout nav = new LinearLayout(this);
+        nav.setGravity(Gravity.CENTER_VERTICAL);
         nav.addView(previous, new LinearLayout.LayoutParams(0, -2, 1));
+        nav.addView(index, new LinearLayout.LayoutParams(0, -2, 1));
         nav.addView(next, new LinearLayout.LayoutParams(0, -2, 1));
         body.addView(nav);
-        body.addView(index);
         body.addView(reading);
         int pages = (markdown.length() - 1) / TEXT_PAGE + 1;
         int[] current = {0};
@@ -322,11 +387,11 @@ public final class DocsActivity extends BaseActivity {
 
     private void showDiscussion(String id) {
         screen("文档讨论", () -> showDoc(id));
-        button("刷新", () -> showDiscussion(id));
-        button("发起讨论", () -> comment(id, ""));
+        toolbarAction("刷新", () -> showDiscussion(id));
+        primaryButton("发起讨论", () -> comment(id, ""));
         run(() -> collection(api.get(docPath(id) + "/comments"), "comments"), comments -> {
             if (comments.length() == 0) {
-                text("暂无讨论。");
+                statePanel("暂无讨论", "", null, null);
                 return;
             }
             Map<String, List<JSONObject>> replies = new HashMap<>();
@@ -381,16 +446,16 @@ public final class DocsActivity extends BaseActivity {
     private void showVersions(JSONObject document) {
         String id = value(document, "id");
         screen("历史版本", () -> showDoc(id));
-        button("刷新", () -> showVersions(document));
+        toolbarAction("刷新", () -> showVersions(document));
         run(() -> collection(api.get(docPath(id) + "/versions"), "versions"), versions -> {
-            if (versions.length() == 0) text("暂无历史版本。");
+            if (versions.length() == 0) statePanel("暂无历史版本", "", null, null);
             for (int i = 0; i < versions.length(); i++) {
                 JSONObject version = versions.optJSONObject(i);
                 int number = version == null ? 0 : version.optInt("number");
                 if (number <= 0) continue;
                 String description = value(version, "message");
                 row("第 " + number + " 版 · " + when(version, "created_at"),
-                        description, () -> showVersion(document, number));
+                        description, () -> navigate(() -> showVersion(document, number)));
             }
         });
     }
@@ -402,7 +467,8 @@ public final class DocsActivity extends BaseActivity {
             heading(titleOf(version));
             String message = value(version, "message");
             if (!message.isEmpty()) text(message);
-            button("恢复为新版本", () -> confirmRestore(document, number));
+            toolbarOverflow("历史版本选项", () -> showActionSheet("历史版本选项",
+                    new String[]{"恢复为新版本"}, which -> confirmRestore(document, number)));
             showMarkdown(value(version, "content"));
         });
     }
@@ -520,6 +586,7 @@ public final class DocsActivity extends BaseActivity {
 
         EditText input(String hint, String initial, boolean multiline) {
             EditText input = new EditText(DocsActivity.this);
+            input.setId(View.generateViewId());
             input.setHint(hint);
             input.setTextSize(16);
             input.setInputType(InputType.TYPE_CLASS_TEXT | (multiline ? InputType.TYPE_TEXT_FLAG_MULTI_LINE : 0));
@@ -531,6 +598,11 @@ public final class DocsActivity extends BaseActivity {
                 input.setSingleLine(true);
             }
             input.setText(initial);
+            styleField(input);
+            TextView label = DocsActivity.this.label(hint, 14, R.color.ink);
+            label.setPadding(0, dp(12), 0, dp(4));
+            label.setLabelFor(input.getId());
+            fields.addView(label);
             fields.addView(input);
             return input;
         }

@@ -24,10 +24,23 @@ final class IssueMarkdown {
                     + "|\\[(?<mention>[^\\[\\]\\r\\n]++)\\]\\(mention://(?:member|agent|squad|issue|all)/(?:[0-9a-fA-F-]++|all)\\)"
                     + "|(?<![!\\\\])\\[(?<label>[^\\[\\]\\r\\n]++)\\]\\((?<target>https?://[^\\s()<>]++)\\)"
                     + "|(?<url>https?://[^\\s<>\"\\[\\]()]++)");
+    private static final Pattern INLINE_WITH_IMAGES = Pattern.compile(INLINE.pattern()
+            + "|(?<![\\\\])!(?<fileCard>file)?\\["
+            + "(?<imageLabel>[^\\\\\\[\\]\\r\\n]*+(?:\\\\.[^\\\\\\[\\]\\r\\n]*+)*+)\\]"
+            + "\\([ \\t]*(?:<(?<bracketSource>[^<>\\r\\n]+)>|(?<imageSource>[^\\s()]+))"
+            + "(?:[ \\t]+(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'))?[ \\t]*\\)");
+
+    interface ImageReference {
+        boolean add(String label, String source, boolean fileCard);
+    }
 
     private IssueMarkdown() {}
 
     static CharSequence render(String markdown, int codeBackground) {
+        return render(markdown, codeBackground, null);
+    }
+
+    static CharSequence render(String markdown, int codeBackground, ImageReference image) {
         if (markdown == null || markdown.isEmpty()) return "";
         SpannableStringBuilder result = new SpannableStringBuilder();
         String fence = "";
@@ -58,33 +71,36 @@ final class IssueMarkdown {
                 result.append(line);
                 continue;
             }
-            appendLine(result, line, codeBackground);
+            appendLine(result, line, codeBackground, image);
         }
         if (codeStart >= 0) styleCode(result, codeStart, codeBackground);
         return result;
     }
 
-    private static void appendLine(SpannableStringBuilder result, String line, int codeBackground) {
+    private static void appendLine(SpannableStringBuilder result, String line, int codeBackground, ImageReference image) {
         Matcher heading = HEADING.matcher(line);
         if (heading.matches()) {
             int start = result.length();
             String text = HEADING_END.matcher(heading.group(2)).replaceFirst("");
-            appendInline(result, text, codeBackground);
+            appendInline(result, text, codeBackground, image);
             apply(result, new StyleSpan(Typeface.BOLD), start);
             apply(result, new RelativeSizeSpan(1.44f - 0.06f * heading.group(1).length()), start);
             return;
         }
         Matcher bullet = BULLET.matcher(line);
         if (bullet.matches()) {
+            int start = result.length();
             result.append(bullet.group(1)).append("• ");
-            appendInline(result, bullet.group(2), codeBackground);
+            int markerEnd = result.length();
+            appendInline(result, bullet.group(2), codeBackground, image);
+            if (image != null && result.length() == markerEnd) result.delete(start, markerEnd);
             return;
         }
-        appendInline(result, line, codeBackground);
+        appendInline(result, line, codeBackground, image);
     }
 
-    private static void appendInline(SpannableStringBuilder result, String line, int codeBackground) {
-        Matcher inline = INLINE.matcher(line);
+    private static void appendInline(SpannableStringBuilder result, String line, int codeBackground, ImageReference image) {
+        Matcher inline = (image == null ? INLINE : INLINE_WITH_IMAGES).matcher(line);
         int cursor = 0;
         while (inline.find()) {
             result.append(line, cursor, inline.start());
@@ -94,7 +110,15 @@ final class IssueMarkdown {
             String under = inline.group("under");
             String link = inline.group("label");
             String mention = inline.group("mention");
-            if (code != null) {
+            String imageLabel = image == null ? null : inline.group("imageLabel");
+            if (imageLabel != null) {
+                String source = inline.group("imageSource");
+                if (source == null) source = inline.group("bracketSource");
+                if (!image.add(imageLabel.replace("\\]", "]").replace("\\[", "["), source,
+                        inline.group("fileCard") != null)) {
+                    result.append(inline.group());
+                }
+            } else if (code != null) {
                 result.append(code);
                 styleCode(result, start, codeBackground);
             } else if (bold != null || under != null) {

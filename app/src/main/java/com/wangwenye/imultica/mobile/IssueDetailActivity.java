@@ -394,6 +394,10 @@ public final class IssueDetailActivity extends BaseActivity {
     }
 
     private void show() {
+        show(false);
+    }
+
+    private void show(boolean animateReturn) {
         if (mutating) return;
         rememberViewport();
         saveTaskInput();
@@ -413,6 +417,7 @@ public final class IssueDetailActivity extends BaseActivity {
             cached = item;
             body.removeAllViews();
             render(item);
+            if (animateReturn) animatePageChange();
         }, failure -> {
             body.removeAllViews();
             if (cached != null) render(cached);
@@ -423,7 +428,7 @@ public final class IssueDetailActivity extends BaseActivity {
 
     private void render(JSONObject issue) {
         toolbarIdentity(Api.first(issue, "identifier"), Api.first(issue, "title"));
-        toolbarIcon(android.R.drawable.ic_menu_search, "搜索任务对话", this::showMessageSearch);
+        toolbarIcon(R.drawable.ic_search, "搜索任务对话", this::showMessageSearch);
         toolbarOverflow("更多操作", this::actions);
         scroll.setOnTouchListener((view, event) -> {
             int action = event.getActionMasked();
@@ -431,11 +436,20 @@ public final class IssueDetailActivity extends BaseActivity {
                     || action == MotionEvent.ACTION_SCROLL) cancelPendingJump();
             return false;
         });
-        TextView state = label("任务状态 · " + IssueText.status(issue), 13, R.color.accent);
+        android.content.res.Configuration configuration = getResources().getConfiguration();
+        boolean stacked = configuration.screenWidthDp <= 360 || configuration.fontScale >= 1.3f;
+        LinearLayout summary = new LinearLayout(this);
+        summary.setOrientation(stacked ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        summary.setBackground(shape(R.color.surface, R.color.line, 12));
+        summary.setPadding(dp(12), dp(10), dp(12), dp(10));
+        TextView state = label("任务状态 · " + IssueText.status(issue), 14, R.color.accent);
         state.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        body.addView(state);
-        ownerLine = label("", 14, R.color.muted);
-        body.addView(ownerLine);
+        summary.addView(state, new LinearLayout.LayoutParams(stacked ? -1 : 0, -2, stacked ? 0 : 1));
+        ownerLine = label("", 13, R.color.muted);
+        ownerLine.setPadding(stacked ? 0 : dp(8), stacked ? dp(4) : 0, 0, 0);
+        summary.addView(ownerLine, new LinearLayout.LayoutParams(stacked ? -1 : 0, -2, stacked ? 0 : 1));
+        body.addView(summary, new LinearLayout.LayoutParams(-1, -2));
         showOwner();
         showDescription(issue);
         heading("任务对话");
@@ -481,11 +495,13 @@ public final class IssueDetailActivity extends BaseActivity {
         summary.setVisibility(descriptionExpanded ? View.VISIBLE : View.GONE);
         Button more = quietButton(descriptionExpanded ? "收起任务说明" : "任务说明", null);
         more.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        more.setSelected(descriptionExpanded);
         more.setOnClickListener(view -> {
             cancelPendingJump();
             descriptionExpanded = !descriptionExpanded;
             summary.setVisibility(descriptionExpanded ? View.VISIBLE : View.GONE);
             more.setText(descriptionExpanded ? "收起任务说明" : "任务说明");
+            more.setSelected(descriptionExpanded);
         });
         body.addView(more);
         body.addView(summary, new LinearLayout.LayoutParams(-1, -2));
@@ -526,13 +542,10 @@ public final class IssueDetailActivity extends BaseActivity {
         LinearLayout entry = new LinearLayout(this);
         entry.setGravity(Gravity.BOTTOM);
         taskInput = new EditText(this);
-        taskInput.setTextSize(16);
         taskInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        styleField(taskInput);
         taskInput.setMaxLines(4);
-        taskInput.setMinHeight(dp(48));
-        taskInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        taskInput.setBackground(shape(R.color.surface, R.color.line, 12));
         taskInput.setText(taskDraft);
         taskInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
@@ -819,9 +832,9 @@ public final class IssueDetailActivity extends BaseActivity {
                 controls.add(1, this::showCurrentExecution);
             }
         }
-        new AlertDialog.Builder(this).setTitle("任务操作").setItems(labels.toArray(new String[0]), (dialog, which) -> {
+        showActionSheet("任务操作", labels.toArray(new String[0]), which -> {
             if (!mutating) controls.get(which).run();
-        }).show();
+        });
     }
 
     private void contextAction(LinearLayout holder, String title, String description, Runnable action) {
@@ -949,11 +962,8 @@ public final class IssueDetailActivity extends BaseActivity {
             contextRows.addView(label("关联消息不可用，已打开任务。", 14, R.color.muted));
         }
         if (commentsUnavailable) {
-            Button retry = new Button(this, null, android.R.attr.borderlessButtonStyle);
-            retry.setText("评论暂时无法更新，点按重试");
-            retry.setAllCaps(false);
-            retry.setOnClickListener(view -> refreshContext());
-            contextRows.addView(retry, new LinearLayout.LayoutParams(-1, -2));
+            contextRows.addView(label("评论暂时无法更新。", 14, R.color.muted));
+            cardButton(contextRows, "重试评论", this::refreshContext);
         }
         if (items.isEmpty() && !commentsUnavailable) {
             String message = timelineComments == null ? "正在载入上下文…" : "还没有评论或智能体回复。";
@@ -977,16 +987,12 @@ public final class IssueDetailActivity extends BaseActivity {
             }
         }
         if (first > 0) {
-            Button earlier = new Button(this, null, android.R.attr.borderlessButtonStyle);
-            earlier.setText("显示更早的消息（" + first + " 条）");
-            earlier.setAllCaps(false);
-            earlier.setOnClickListener(view -> {
+            cardButton(contextRows, "显示更早的消息（" + first + " 条）", () -> {
                 cancelPendingJump();
                 viewportToRestore = captureViewport();
                 visibleMessages += CONTEXT_PAGE;
                 renderContext();
             });
-            contextRows.addView(earlier, new LinearLayout.LayoutParams(-1, -2));
         }
         for (int i = first; i < end; i++) {
             IssueContext.Item item = items.get(i);
@@ -1156,7 +1162,7 @@ public final class IssueDetailActivity extends BaseActivity {
         String name = messageAuthor(item);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(4), dp(10), dp(8));
+        card.setPadding(dp(12), dp(4), dp(8), dp(12));
         String key = cardKey(item);
         boolean highlighted = key.equals(inboxHighlight);
         boolean located = key.equals(messageTarget);
@@ -1200,8 +1206,10 @@ public final class IssueDetailActivity extends BaseActivity {
                 card.addView(label(text, 13, R.color.muted));
             }
         }
-        if (!item.content.isEmpty()) {
-            TextView content = addMarkdown(card, item.content);
+        JSONArray attachments = json.optJSONArray("attachments");
+        MessageImages.Content media = messageImages().parse(item.content, attachments);
+        if (!media.text.toString().trim().isEmpty()) {
+            TextView content = addRenderedMarkdown(card, media.text);
             if (term != null) {
                 int offset = IssueMessageSearch.find(term, content.getText());
                 if (offset >= 0) {
@@ -1211,12 +1219,14 @@ public final class IssueDetailActivity extends BaseActivity {
                 }
             }
         }
-        JSONArray attachments = json.optJSONArray("attachments");
+        messageImages().append(card, media, this::saveAttachment);
         for (int i = 0; attachments != null && i < attachments.length(); i++) {
             JSONObject attachment = attachments.optJSONObject(i);
             String id = Api.first(attachment, "id");
             String title = Api.first(attachment, "filename", "name");
-            if (!id.isEmpty() && !title.isEmpty()) cardButton(card, title, () -> saveAttachment(id, title));
+            if (!id.isEmpty() && !title.isEmpty() && !media.hasPreview(attachment)) {
+                cardButton(card, title, () -> saveAttachment(id, title));
+            }
         }
         String sent = sentReceipts.get(commentId);
         if (sent != null) {
@@ -1231,17 +1241,19 @@ public final class IssueDetailActivity extends BaseActivity {
     }
 
     private void cardButton(LinearLayout parent, String title, Runnable action) {
-        Button view = new Button(this, null, android.R.attr.borderlessButtonStyle);
-        view.setText(title);
-        view.setAllCaps(false);
-        view.setOnClickListener(button -> action.run());
+        Button view = quietButton(title, action);
+        view.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         parent.addView(view, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private TextView addMarkdown(LinearLayout parent, String raw) {
+        return addRenderedMarkdown(parent, IssueMarkdown.render(raw, getColor(R.color.page_background)));
+    }
+
+    private TextView addRenderedMarkdown(LinearLayout parent, CharSequence formatted) {
         TextView content = label("", 15, R.color.ink);
         content.setPadding(0, dp(7), 0, dp(4));
-        content.setText(IssueMarkdown.render(raw, getColor(R.color.page_background)));
+        content.setText(formatted);
         content.setTextIsSelectable(true);
         parent.addView(content, new LinearLayout.LayoutParams(-1, -2));
         return content;
@@ -1748,11 +1760,13 @@ public final class IssueDetailActivity extends BaseActivity {
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), PICK_FILE));
         run(() -> Api.array(api.get(path() + "/attachments"), "attachments"), items -> {
             if (items.length() == 0) text("暂无附件。");
+            MessageImages.Content media = messageImages().parse("", items);
+            messageImages().append(body, media, this::saveAttachment);
             for (int i = 0; i < items.length(); i++) {
                 JSONObject item = items.optJSONObject(i);
                 String attachment = Api.first(item, "id");
                 String name = Api.first(item, "filename");
-                if (attachment.isEmpty() || name.isEmpty()) continue;
+                if (attachment.isEmpty() || name.isEmpty() || media.hasPreview(item)) continue;
                 row(name, "保存到手机", () -> saveAttachment(attachment, name));
             }
         });
@@ -1762,7 +1776,7 @@ public final class IssueDetailActivity extends BaseActivity {
         downloadId = id;
         startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
-                .putExtra(Intent.EXTRA_TITLE, title), SAVE_FILE);
+                .putExtra(Intent.EXTRA_TITLE, title.replace('/', '_').replace('\\', '_')), SAVE_FILE);
     }
 
     private String filename(Uri file) {
@@ -1823,6 +1837,7 @@ public final class IssueDetailActivity extends BaseActivity {
     }
 
     private void contextSubpage(String name, String title) {
+        boolean entering = !name.equals(screen);
         rememberViewport();
         saveTaskInput();
         screen = name;
@@ -1830,6 +1845,7 @@ public final class IssueDetailActivity extends BaseActivity {
         contextCards.clear();
         contextHandler.removeCallbacks(refreshTick);
         page(title);
+        if (entering) animatePageChange();
     }
 
     private void mutate(java.util.concurrent.Callable<Object> task, Runnable updated) {
@@ -1849,7 +1865,7 @@ public final class IssueDetailActivity extends BaseActivity {
     public void onBackPressed() {
         if (mutating) return;
         if (!screen.equals("issue")) {
-            show();
+            show(true);
             return;
         }
         super.onBackPressed();
